@@ -20,12 +20,13 @@ use crate::commit_attribution::commit_message_trailer_instruction;
 use crate::compact;
 use crate::config::ManagedFeatures;
 use crate::connectors;
+use crate::default_skill_metadata_budget;
 use crate::exec_policy::ExecPolicyManager;
 use crate::installation_id::resolve_installation_id;
 use crate::parse_turn_item;
 use crate::path_utils::normalize_for_native_workdir;
 use crate::realtime_conversation::RealtimeConversationManager;
-use crate::render_skills_section;
+use crate::render_skills_section_with_budget;
 use crate::rollout::find_thread_name_by_id;
 use crate::session_prefix::format_subagent_notification_message;
 use crate::skills_load_input_from_config;
@@ -365,12 +366,12 @@ pub struct Codex {
 
 pub(crate) type SessionLoopTermination = Shared<BoxFuture<'static, ()>>;
 
-/// Wrapper returned by [`Codex::spawn`] containing the spawned [`Codex`],
-/// the submission id for the initial `ConfigureSession` request and the
-/// unique session id.
+/// Wrapper returned by [`Codex::spawn`] containing the spawned [`Codex`], the
+/// unique session id, and any warnings known at thread start.
 pub struct CodexSpawnOk {
     pub codex: Codex,
     pub thread_id: ThreadId,
+    pub thread_start_warnings: Vec<String>,
 }
 
 pub(crate) struct CodexSpawnArgs {
@@ -548,6 +549,14 @@ impl Codex {
         let model_info = models_manager
             .get_model_info(model.as_str(), &config.to_models_manager_config())
             .await;
+        let implicit_skills = loaded_skills.allowed_skills_for_implicit_invocation();
+        let thread_start_warnings = render_skills_section_with_budget(
+            &implicit_skills,
+            default_skill_metadata_budget(model_info.context_window),
+        )
+        .and_then(|rendered| rendered.report.warning_message())
+        .into_iter()
+        .collect();
         let base_instructions = config
             .base_instructions
             .clone()
@@ -665,7 +674,11 @@ impl Codex {
             session_loop_termination: session_loop_termination_from_handle(session_loop_handle),
         };
 
-        Ok(CodexSpawnOk { codex, thread_id })
+        Ok(CodexSpawnOk {
+            codex,
+            thread_id,
+            thread_start_warnings,
+        })
     }
 
     /// Submit the `op` wrapped in a `Submission` with a unique ID.
@@ -2418,8 +2431,11 @@ impl Session {
             .turn_skills
             .outcome
             .allowed_skills_for_implicit_invocation();
-        if let Some(skills_section) = render_skills_section(&implicit_skills) {
-            developer_sections.push(skills_section);
+        if let Some(rendered_skills) = render_skills_section_with_budget(
+            &implicit_skills,
+            default_skill_metadata_budget(turn_context.model_info.context_window),
+        ) {
+            developer_sections.push(rendered_skills.text);
         }
         let loaded_plugins = self
             .services
