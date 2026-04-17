@@ -1,8 +1,10 @@
 use crate::agent::AgentStatus;
 use crate::codex::Codex;
+use crate::codex::SessionEnvironment;
 use crate::codex::SteerInputError;
 use crate::config::ConstraintResult;
 use crate::file_watcher::WatchRegistration;
+use codex_exec_server::Environment;
 use codex_features::Feature;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::Personality;
@@ -154,6 +156,21 @@ impl CodexThread {
     /// `thread/tokenUsage/updated` payload incomplete.
     pub async fn token_usage_info(&self) -> Option<TokenUsageInfo> {
         self.codex.session.token_usage_info().await
+    }
+
+    pub(crate) fn selected_environment(&self) -> Option<std::sync::Arc<Environment>> {
+        self.codex.session.services.environment.clone()
+    }
+
+    pub(crate) async fn update_environments(
+        &self,
+        environments: Vec<SessionEnvironment>,
+    ) -> ConstraintResult<()> {
+        self.codex.update_environments(environments).await
+    }
+
+    pub(crate) async fn environments(&self) -> Vec<SessionEnvironment> {
+        self.codex.environments().await
     }
 
     /// Records a user-role session-prefix message without creating a new user turn boundary.

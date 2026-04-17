@@ -41,7 +41,6 @@ use codex_app_server_protocol::McpServerElicitationRequest;
 use codex_app_server_protocol::McpServerElicitationRequestParams;
 use codex_config::types::OAuthCredentialsStoreMode;
 use codex_exec_server::Environment;
-use codex_exec_server::EnvironmentManager;
 use codex_exec_server::FileSystemSandboxContext;
 use codex_features::FEATURES;
 use codex_features::Feature;
@@ -176,6 +175,7 @@ use self::review::spawn_review_thread;
 pub(crate) use self::session::AppServerClientMetadata;
 pub(crate) use self::session::Session;
 pub(crate) use self::session::SessionConfiguration;
+pub(crate) use self::session::SessionEnvironment;
 pub(crate) use self::session::SessionSettingsUpdate;
 #[cfg(test)]
 use self::turn::AssistantMessageStreamParsers;
@@ -377,7 +377,7 @@ pub(crate) struct CodexSpawnArgs {
     pub(crate) config: Config,
     pub(crate) auth_manager: Arc<AuthManager>,
     pub(crate) models_manager: Arc<ModelsManager>,
-    pub(crate) environment_manager: Arc<EnvironmentManager>,
+    pub(crate) environments: Vec<SessionEnvironment>,
     pub(crate) skills_manager: Arc<SkillsManager>,
     pub(crate) plugins_manager: Arc<PluginsManager>,
     pub(crate) mcp_manager: Arc<McpManager>,
@@ -430,7 +430,7 @@ impl Codex {
             mut config,
             auth_manager,
             models_manager,
-            environment_manager,
+            environments,
             skills_manager,
             plugins_manager,
             mcp_manager,
@@ -450,10 +450,9 @@ impl Codex {
         let (tx_sub, rx_sub) = async_channel::bounded(SUBMISSION_CHANNEL_CAPACITY);
         let (tx_event, rx_event) = async_channel::unbounded();
 
-        let environment = environment_manager
-            .current()
-            .await
-            .map_err(|err| CodexErr::Fatal(format!("failed to create environment: {err}")))?;
+        let environment = environments
+            .first()
+            .map(|environment| Arc::clone(&environment.environment));
         let fs = environment
             .as_ref()
             .map(|environment| environment.get_filesystem());
@@ -615,6 +614,7 @@ impl Codex {
             app_server_client_name: None,
             app_server_client_version: None,
             session_source,
+            environments: environments.clone(),
             dynamic_tools,
             persist_extended_history,
             inherited_shell_snapshot,
@@ -640,7 +640,7 @@ impl Codex {
             mcp_manager.clone(),
             skills_watcher,
             agent_control,
-            environment,
+            environments,
             analytics_events_client,
         )
         .await
@@ -757,6 +757,18 @@ impl Codex {
             .await
     }
 
+    pub(crate) async fn update_environments(
+        &self,
+        environments: Vec<SessionEnvironment>,
+    ) -> ConstraintResult<()> {
+        self.session
+            .update_settings(SessionSettingsUpdate {
+                environments: Some(environments),
+                ..Default::default()
+            })
+            .await
+    }
+
     pub(crate) async fn agent_status(&self) -> AgentStatus {
         self.agent_status.borrow().clone()
     }
@@ -764,6 +776,11 @@ impl Codex {
     pub(crate) async fn thread_config_snapshot(&self) -> ThreadConfigSnapshot {
         let state = self.session.state.lock().await;
         state.session_configuration.thread_config_snapshot()
+    }
+
+    pub(crate) async fn environments(&self) -> Vec<SessionEnvironment> {
+        let state = self.session.state.lock().await;
+        state.session_configuration.environments.clone()
     }
 
     pub(crate) fn state_db(&self) -> Option<state_db::StateDbHandle> {

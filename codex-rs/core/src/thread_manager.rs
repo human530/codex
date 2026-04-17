@@ -4,10 +4,12 @@ use crate::codex::Codex;
 use crate::codex::CodexSpawnArgs;
 use crate::codex::CodexSpawnOk;
 use crate::codex::INITIAL_SUBMIT_ID;
+use crate::codex::SessionEnvironment;
 use crate::codex_thread::CodexThread;
 use crate::config::Config;
 use crate::file_watcher::FileWatcher;
 use crate::mcp::McpManager;
+use crate::path_utils::normalize_for_native_workdir;
 use crate::plugins::PluginsManager;
 use crate::rollout::RolloutRecorder;
 use crate::rollout::truncation;
@@ -41,6 +43,7 @@ use codex_protocol::protocol::Op;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::W3cTraceContext;
@@ -369,6 +372,32 @@ impl ThreadManager {
         self.state.environment_manager.clone()
     }
 
+    pub(crate) async fn resolve_turn_environments(
+        &self,
+        fallback_cwd: &AbsolutePathBuf,
+        environments: &[codex_protocol::protocol::TurnEnvironment],
+    ) -> CodexResult<Vec<SessionEnvironment>> {
+        self.state
+            .resolve_environments(fallback_cwd, environments)
+            .await
+    }
+
+    pub async fn update_thread_environments(
+        &self,
+        thread_id: ThreadId,
+        fallback_cwd: &AbsolutePathBuf,
+        environments: &[codex_protocol::protocol::TurnEnvironment],
+    ) -> CodexResult<()> {
+        let resolved_environments = self
+            .resolve_turn_environments(fallback_cwd, environments)
+            .await?;
+        let thread = self.get_thread(thread_id).await?;
+        thread
+            .update_environments(resolved_environments)
+            .await
+            .map_err(|err| CodexErr::Fatal(format!("failed to update environments: {err}")))
+    }
+
     pub fn get_models_manager(&self) -> Arc<ModelsManager> {
         self.state.models_manager.clone()
     }
@@ -488,6 +517,7 @@ impl ThreadManager {
             persist_extended_history,
             /*metrics_service_name*/ None,
             /*parent_trace*/ None,
+            /*environments*/ None,
         ))
         .await
     }
@@ -500,6 +530,7 @@ impl ThreadManager {
         persist_extended_history: bool,
         metrics_service_name: Option<String>,
         parent_trace: Option<W3cTraceContext>,
+        environments: Option<Vec<codex_protocol::protocol::TurnEnvironment>>,
     ) -> CodexResult<NewThread> {
         Box::pin(self.state.spawn_thread(
             config,
@@ -511,6 +542,7 @@ impl ThreadManager {
             metrics_service_name,
             parent_trace,
             /*user_shell_override*/ None,
+            environments,
         ))
         .await
     }
@@ -551,6 +583,7 @@ impl ThreadManager {
             /*metrics_service_name*/ None,
             parent_trace,
             /*user_shell_override*/ None,
+            /*environments*/ None,
         ))
         .await
     }
@@ -570,6 +603,7 @@ impl ThreadManager {
             /*metrics_service_name*/ None,
             /*parent_trace*/ None,
             /*user_shell_override*/ Some(user_shell_override),
+            /*environments*/ None,
         ))
         .await
     }
@@ -592,6 +626,7 @@ impl ThreadManager {
             /*metrics_service_name*/ None,
             /*parent_trace*/ None,
             /*user_shell_override*/ Some(user_shell_override),
+            /*environments*/ None,
         ))
         .await
     }
@@ -700,6 +735,7 @@ impl ThreadManager {
             /*metrics_service_name*/ None,
             parent_trace,
             /*user_shell_override*/ None,
+            /*environments*/ None,
         ))
         .await
     }
@@ -801,6 +837,7 @@ impl ThreadManagerState {
             inherited_exec_policy,
             /*parent_trace*/ None,
             /*user_shell_override*/ None,
+            /*environments*/ None,
         ))
         .await
     }
@@ -828,6 +865,7 @@ impl ThreadManagerState {
             inherited_exec_policy,
             /*parent_trace*/ None,
             /*user_shell_override*/ None,
+            /*environments*/ None,
         ))
         .await
     }
@@ -856,6 +894,7 @@ impl ThreadManagerState {
             inherited_exec_policy,
             /*parent_trace*/ None,
             /*user_shell_override*/ None,
+            /*environments*/ None,
         ))
         .await
     }
@@ -873,6 +912,7 @@ impl ThreadManagerState {
         metrics_service_name: Option<String>,
         parent_trace: Option<W3cTraceContext>,
         user_shell_override: Option<crate::shell::Shell>,
+        environments: Option<Vec<codex_protocol::protocol::TurnEnvironment>>,
     ) -> CodexResult<NewThread> {
         Box::pin(self.spawn_thread_with_source(
             config,
@@ -887,8 +927,70 @@ impl ThreadManagerState {
             /*inherited_exec_policy*/ None,
             parent_trace,
             user_shell_override,
+            environments,
         ))
         .await
+    }
+
+    async fn inherited_environments_for_source(
+        &self,
+        session_source: &SessionSource,
+    ) -> Option<Vec<SessionEnvironment>> {
+        let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id, ..
+        }) = session_source
+        else {
+            return None;
+        };
+        let Ok(parent_thread) = self.get_thread(*parent_thread_id).await else {
+            return None;
+        };
+        let environments = parent_thread.environments().await;
+        if environments.is_empty() {
+            None
+        } else {
+            Some(environments)
+        }
+    }
+
+    async fn resolve_environments(
+        &self,
+        fallback_cwd: &AbsolutePathBuf,
+        environments: &[codex_protocol::protocol::TurnEnvironment],
+    ) -> CodexResult<Vec<SessionEnvironment>> {
+        let mut resolved = Vec::with_capacity(environments.len());
+        for environment in environments {
+            let cwd = environment
+                .cwd
+                .as_ref()
+                .map(|cwd| {
+                    AbsolutePathBuf::relative_to_current_dir(normalize_for_native_workdir(
+                        cwd.as_path(),
+                    ))
+                    .unwrap_or_else(|err| {
+                        warn!("failed to normalize startup environment cwd: {cwd:?}: {err}");
+                        fallback_cwd.clone()
+                    })
+                })
+                .unwrap_or_else(|| fallback_cwd.clone());
+            let resolved_environment = self
+                .environment_manager
+                .environment(Some(environment.environment_id.as_str()))
+                .await
+                .map_err(|err| CodexErr::Fatal(format!("failed to create environment: {err}")))?
+                .ok_or_else(|| {
+                    CodexErr::Fatal(format!(
+                        "environment `{}` did not resolve to an execution environment",
+                        environment.environment_id
+                    ))
+                })?;
+            resolved.push(SessionEnvironment {
+                environment_id: environment.environment_id.clone(),
+                cwd,
+                environment: resolved_environment,
+            });
+        }
+        Ok(resolved)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -906,12 +1008,35 @@ impl ThreadManagerState {
         inherited_exec_policy: Option<Arc<crate::exec_policy::ExecPolicyManager>>,
         parent_trace: Option<W3cTraceContext>,
         user_shell_override: Option<crate::shell::Shell>,
+        environments: Option<Vec<codex_protocol::protocol::TurnEnvironment>>,
     ) -> CodexResult<NewThread> {
-        let environment = self
-            .environment_manager
-            .current()
+        let effective_environments = if let Some(environments) =
+            environments.filter(|environments| !environments.is_empty())
+        {
+            self.resolve_environments(&config.cwd, &environments)
+                .await?
+        } else if let Some(environments) = self
+            .inherited_environments_for_source(&session_source)
             .await
-            .map_err(|err| CodexErr::Fatal(format!("failed to create environment: {err}")))?;
+        {
+            environments
+        } else {
+            let default_environments = self
+                .environment_manager
+                .default_config()
+                .map(|environment| {
+                    vec![codex_protocol::protocol::TurnEnvironment {
+                        environment_id: environment.id().to_string(),
+                        cwd: None,
+                    }]
+                })
+                .unwrap_or_default();
+            self.resolve_environments(&config.cwd, &default_environments)
+                .await?
+        };
+        let environment = effective_environments
+            .first()
+            .map(|environment| Arc::clone(&environment.environment));
         let watch_registration = match environment.as_ref() {
             Some(environment) if !environment.is_remote() => {
                 self.skills_watcher
@@ -931,7 +1056,7 @@ impl ThreadManagerState {
             config,
             auth_manager,
             models_manager: Arc::clone(&self.models_manager),
-            environment_manager: Arc::clone(&self.environment_manager),
+            environments: effective_environments,
             skills_manager: Arc::clone(&self.skills_manager),
             plugins_manager: Arc::clone(&self.plugins_manager),
             mcp_manager: Arc::clone(&self.mcp_manager),

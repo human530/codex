@@ -102,6 +102,21 @@
       ],
       "type": "string"
     },
+    "ThreadEnvironmentParams": {
+      "properties": {
+        "cwd": {
+          "type": "string"
+        },
+        "environmentId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cwd",
+        "environmentId"
+      ],
+      "type": "object"
+    },
     "ThreadStartSource": {
       "enum": [
         "startup",
@@ -154,6 +169,16 @@
     "developerInstructions": {
       "type": [
         "string",
+        "null"
+      ]
+    },
+    "environments": {
+      "description": "Optional ordered environments to use for this thread. For now only the first entry is used. When omitted or empty, the default environment is used.",
+      "items": {
+        "$ref": "#/definitions/ThreadEnvironmentParams"
+      },
+      "type": [
+        "array",
         "null"
       ]
     },

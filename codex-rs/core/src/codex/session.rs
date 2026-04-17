@@ -78,10 +78,21 @@ pub(crate) struct SessionConfiguration {
     pub(super) app_server_client_version: Option<String>,
     /// Source of the session (cli, vscode, exec, mcp, ...)
     pub(super) session_source: SessionSource,
+    /// Ordered environment selections attached to this thread/session. Existing
+    /// runtime consumers use the first resolved environment while follow-up work
+    /// migrates tools to become multi-environment aware.
+    pub(super) environments: Vec<SessionEnvironment>,
     pub(super) dynamic_tools: Vec<DynamicToolSpec>,
     pub(super) persist_extended_history: bool,
     pub(super) inherited_shell_snapshot: Option<Arc<ShellSnapshot>>,
     pub(super) user_shell_override: Option<shell::Shell>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SessionEnvironment {
+    pub(crate) environment_id: String,
+    pub(crate) cwd: AbsolutePathBuf,
+    pub(crate) environment: Arc<Environment>,
 }
 
 impl SessionConfiguration {
@@ -103,6 +114,18 @@ impl SessionConfiguration {
             personality: self.personality,
             session_source: self.session_source.clone(),
         }
+    }
+
+    fn normalize_session_environment_cwd(
+        &self,
+        cwd: &PathBuf,
+        fallback_cwd: &AbsolutePathBuf,
+    ) -> AbsolutePathBuf {
+        AbsolutePathBuf::relative_to_current_dir(normalize_for_native_workdir(cwd.as_path()))
+            .unwrap_or_else(|e| {
+                warn!("failed to normalize update cwd: {cwd:?}: {e}");
+                fallback_cwd.clone()
+            })
     }
 
     pub(crate) fn apply(&self, updates: &SessionSettingsUpdate) -> ConstraintResult<Self> {
@@ -140,20 +163,19 @@ impl SessionConfiguration {
         if let Some(windows_sandbox_level) = updates.windows_sandbox_level {
             next_configuration.windows_sandbox_level = windows_sandbox_level;
         }
+        if let Some(environments) = updates.environments.as_ref() {
+            next_configuration.environments = environments.clone();
+        }
 
-        let absolute_cwd = updates
-            .cwd
-            .as_ref()
-            .map(|cwd| {
-                AbsolutePathBuf::relative_to_current_dir(normalize_for_native_workdir(
-                    cwd.as_path(),
-                ))
-                .unwrap_or_else(|e| {
-                    warn!("failed to normalize update cwd: {cwd:?}: {e}");
-                    self.cwd.clone()
-                })
-            })
-            .unwrap_or_else(|| self.cwd.clone());
+        let absolute_cwd = if let Some(cwd) = updates.cwd.as_ref() {
+            self.normalize_session_environment_cwd(cwd, &self.cwd)
+        } else {
+            next_configuration
+                .environments
+                .first()
+                .map(|environment| environment.cwd.clone())
+                .unwrap_or_else(|| self.cwd.clone())
+        };
 
         let cwd_changed = absolute_cwd.as_path() != self.cwd.as_path();
         next_configuration.cwd = absolute_cwd;
@@ -185,6 +207,7 @@ impl SessionConfiguration {
 
 #[derive(Default, Clone)]
 pub(crate) struct SessionSettingsUpdate {
+    pub(crate) environments: Option<Vec<SessionEnvironment>>,
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) approval_policy: Option<AskForApproval>,
     pub(crate) approvals_reviewer: Option<ApprovalsReviewer>,
@@ -222,7 +245,7 @@ impl Session {
         mcp_manager: Arc<McpManager>,
         skills_watcher: Arc<SkillsWatcher>,
         agent_control: AgentControl,
-        environment: Option<Arc<Environment>>,
+        environments: Vec<SessionEnvironment>,
         analytics_events_client: Option<AnalyticsEventsClient>,
     ) -> anyhow::Result<Arc<Self>> {
         debug!(
@@ -676,7 +699,9 @@ impl Session {
             code_mode_service: crate::tools::code_mode::CodeModeService::new(
                 config.js_repl_node_path.clone(),
             ),
-            environment,
+            environment: environments
+                .first()
+                .map(|environment| Arc::clone(&environment.environment)),
         };
         services
             .model_client

@@ -2280,6 +2280,7 @@ impl CodexMessageProcessor {
             personality,
             ephemeral,
             session_start_source,
+            environments,
             persist_extended_history,
         } = params;
         let mut typesafe_overrides = self.build_thread_config_overrides(
@@ -2327,6 +2328,15 @@ impl CodexMessageProcessor {
                 service_name,
                 experimental_raw_events,
                 request_trace,
+                environments.map(|environments| {
+                    environments
+                        .into_iter()
+                        .map(|environment| codex_protocol::protocol::TurnEnvironment {
+                            environment_id: environment.environment_id,
+                            cwd: Some(environment.cwd.into_path_buf()),
+                        })
+                        .collect()
+                }),
             )
             .await;
         };
@@ -2403,6 +2413,7 @@ impl CodexMessageProcessor {
         service_name: Option<String>,
         experimental_raw_events: bool,
         request_trace: Option<W3cTraceContext>,
+        environments: Option<Vec<codex_protocol::protocol::TurnEnvironment>>,
     ) {
         let requested_cwd = typesafe_overrides.cwd.clone();
         let mut config = match derive_config_from_params(
@@ -2551,6 +2562,7 @@ impl CodexMessageProcessor {
                 persist_extended_history,
                 service_name,
                 request_trace,
+                environments,
             )
             .instrument(tracing::info_span!(
                 "app_server.thread_start.create_thread",
@@ -6186,7 +6198,12 @@ impl CodexMessageProcessor {
         };
         let skills_manager = self.thread_manager.skills_manager();
         let plugins_manager = self.thread_manager.plugins_manager();
-        let fs = match self.thread_manager.environment_manager().current().await {
+        let fs = match self
+            .thread_manager
+            .environment_manager()
+            .default_environment()
+            .await
+        {
             Ok(Some(environment)) => Some(environment.get_filesystem()),
             Ok(None) => None,
             Err(err) => {
@@ -6859,7 +6876,7 @@ impl CodexMessageProcessor {
             self.outgoing.send_error(request_id, error).await;
             return;
         }
-        let (_, thread) = match self.load_thread(&params.thread_id).await {
+        let (thread_id, thread) = match self.load_thread(&params.thread_id).await {
             Ok(v) => v,
             Err(error) => {
                 self.track_error_response(&request_id, &error, /*error_type*/ None);
@@ -6885,24 +6902,62 @@ impl CodexMessageProcessor {
         let collaboration_mode = params.collaboration_mode.map(|mode| {
             self.normalize_turn_start_collaboration_mode(mode, collaboration_modes_config)
         });
+        let TurnStartParams {
+            thread_id: _,
+            input,
+            environments,
+            responsesapi_client_metadata,
+            cwd,
+            approval_policy,
+            approvals_reviewer,
+            sandbox_policy,
+            model,
+            service_tier,
+            effort,
+            summary,
+            personality,
+            output_schema,
+            collaboration_mode: _,
+        } = params;
+        let environments = environments.map(|environments| {
+            environments
+                .into_iter()
+                .map(|environment| codex_protocol::protocol::TurnEnvironment {
+                    environment_id: environment.environment_id,
+                    cwd: Some(environment.cwd.into_path_buf()),
+                })
+                .collect::<Vec<_>>()
+        });
+        if let Some(environments) = environments.as_ref() {
+            let fallback_cwd = thread.config_snapshot().await.cwd;
+            if let Err(err) = self
+                .thread_manager
+                .update_thread_environments(thread_id, &fallback_cwd, environments)
+                .await
+            {
+                self.send_internal_error(
+                    request_id,
+                    format!("failed to update environments: {err}"),
+                )
+                .await;
+                return;
+            }
+        }
 
         // Map v2 input items to core input items.
-        let mapped_items: Vec<CoreInputItem> = params
-            .input
-            .into_iter()
-            .map(V2UserInput::into_core)
-            .collect();
+        let mapped_items: Vec<CoreInputItem> =
+            input.into_iter().map(V2UserInput::into_core).collect();
 
-        let has_any_overrides = params.cwd.is_some()
-            || params.approval_policy.is_some()
-            || params.approvals_reviewer.is_some()
-            || params.sandbox_policy.is_some()
-            || params.model.is_some()
-            || params.service_tier.is_some()
-            || params.effort.is_some()
-            || params.summary.is_some()
+        let has_any_overrides = cwd.is_some()
+            || approval_policy.is_some()
+            || approvals_reviewer.is_some()
+            || sandbox_policy.is_some()
+            || model.is_some()
+            || service_tier.is_some()
+            || effort.is_some()
+            || summary.is_some()
             || collaboration_mode.is_some()
-            || params.personality.is_some();
+            || personality.is_some();
 
         // If any overrides are provided, update the session turn context first.
         if has_any_overrides {
@@ -6911,19 +6966,19 @@ impl CodexMessageProcessor {
                     &request_id,
                     thread.as_ref(),
                     Op::OverrideTurnContext {
-                        cwd: params.cwd,
-                        approval_policy: params.approval_policy.map(AskForApproval::to_core),
-                        approvals_reviewer: params
-                            .approvals_reviewer
+                        environments: None,
+                        cwd,
+                        approval_policy: approval_policy.map(AskForApproval::to_core),
+                        approvals_reviewer: approvals_reviewer
                             .map(codex_app_server_protocol::ApprovalsReviewer::to_core),
-                        sandbox_policy: params.sandbox_policy.map(|p| p.to_core()),
+                        sandbox_policy: sandbox_policy.map(|p| p.to_core()),
                         windows_sandbox_level: None,
-                        model: params.model,
-                        effort: params.effort.map(Some),
-                        summary: params.summary,
-                        service_tier: params.service_tier,
+                        model,
+                        effort: effort.map(Some),
+                        summary,
+                        service_tier,
                         collaboration_mode,
-                        personality: params.personality,
+                        personality,
                     },
                 )
                 .await;
@@ -6936,8 +6991,8 @@ impl CodexMessageProcessor {
                 thread.as_ref(),
                 Op::UserInput {
                     items: mapped_items,
-                    final_output_json_schema: params.output_schema,
-                    responsesapi_client_metadata: params.responsesapi_client_metadata,
+                    final_output_json_schema: output_schema,
+                    responsesapi_client_metadata,
                 },
             )
             .await;
