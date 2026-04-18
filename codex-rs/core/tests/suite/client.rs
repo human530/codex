@@ -1103,7 +1103,7 @@ async fn prefers_apikey_when_config_prefers_apikey_even_with_chatgpt_tokens() {
                 .enabled(Feature::DefaultModeRequestUserInput),
         },
         Arc::new(codex_exec_server::EnvironmentManager::new(
-            /*exec_server_url*/ None,
+            codex_exec_server::EnvironmentManagerArgs::default(),
         )),
         /*analytics_events_client*/ None,
     );

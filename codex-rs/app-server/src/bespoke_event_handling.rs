@@ -3453,7 +3453,7 @@ mod tests {
                 config.model_provider.clone(),
                 config.codex_home.to_path_buf(),
                 Arc::new(codex_exec_server::EnvironmentManager::new(
-                    /*exec_server_url*/ None,
+                    codex_exec_server::EnvironmentManagerArgs::default(),
                 )),
             ),
         );

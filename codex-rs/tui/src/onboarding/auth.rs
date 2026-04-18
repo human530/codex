@@ -990,7 +990,7 @@ mod tests {
             feedback: codex_feedback::CodexFeedback::new(),
             log_db: None,
             environment_manager: Arc::new(codex_app_server_client::EnvironmentManager::new(
-                /*exec_server_url*/ None,
+                codex_app_server_client::EnvironmentManagerArgs::default(),
             )),
             config_warnings: Vec::new(),
             session_source: SessionSource::Cli,
