@@ -350,7 +350,9 @@ async fn review_restores_context_window_indicator() {
 async fn restore_thread_input_state_restores_pending_steers_without_downgrading_them() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     let mut pending_steers = VecDeque::new();
-    pending_steers.push_back(UserMessage::from("pending steer"));
+    let mut pending_steer = pending_steer("pending steer");
+    pending_steer.turn_id = Some("turn-1".to_string());
+    pending_steers.push_back(pending_steer);
     let mut rejected_steers_queue = VecDeque::new();
     rejected_steers_queue.push_back(UserMessage::from("already rejected"));
     let mut queued_user_messages = VecDeque::new();
@@ -361,6 +363,7 @@ async fn restore_thread_input_state_restores_pending_steers_without_downgrading_
         pending_steers,
         rejected_steers_queue,
         queued_user_messages,
+        active_turn_id: Some("turn-1".to_string()),
         current_collaboration_mode: chat.current_collaboration_mode.clone(),
         active_collaboration_mask: chat.active_collaboration_mask.clone(),
         task_running: false,
@@ -375,6 +378,10 @@ async fn restore_thread_input_state_restores_pending_steers_without_downgrading_
     assert_eq!(
         chat.pending_steers.front().unwrap().user_message.text,
         "pending steer"
+    );
+    assert_eq!(
+        chat.pending_steers.front().unwrap().turn_id.as_deref(),
+        Some("turn-1")
     );
 }
 
@@ -433,6 +440,228 @@ async fn steer_enter_uses_pending_steers_while_turn_is_running_without_streaming
     let inserted = drain_insert_history(&mut rx);
     assert_eq!(inserted.len(), 1);
     assert!(lines_to_single_string(&inserted[0]).contains("queued while running"));
+}
+
+#[tokio::test]
+async fn unacknowledged_pending_steer_is_retried_as_follow_up_when_turn_completes() {
+    let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.on_task_started();
+
+    chat.bottom_pane
+        .set_composer_text("try again after tool".to_string(), Vec::new(), Vec::new());
+    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    match next_submit_op(&mut op_rx) {
+        Op::UserTurn { .. } => {}
+        other => panic!("expected running-turn steer submit, got {other:?}"),
+    }
+    assert_eq!(chat.pending_steers.len(), 1);
+
+    chat.on_task_complete(/*last_agent_message*/ None, /*from_replay*/ false);
+
+    match next_submit_op(&mut op_rx) {
+        Op::UserTurn { items, .. } => assert_eq!(
+            items,
+            vec![UserInput::Text {
+                text: "try again after tool".to_string(),
+                text_elements: Vec::new(),
+            }]
+        ),
+        other => panic!("expected unacknowledged steer to be retried, got {other:?}"),
+    }
+    assert!(chat.pending_steers.is_empty());
+    assert!(chat.rejected_steers_queue.is_empty());
+}
+
+#[tokio::test]
+async fn replayed_completion_does_not_retry_pending_steer() {
+    let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.on_task_started();
+
+    chat.bottom_pane
+        .set_composer_text("already committed".to_string(), Vec::new(), Vec::new());
+    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    match next_submit_op(&mut op_rx) {
+        Op::UserTurn { .. } => {}
+        other => panic!("expected running-turn steer submit, got {other:?}"),
+    }
+    assert_eq!(chat.pending_steers.len(), 1);
+
+    chat.replay_thread_turns(
+        vec![AppServerTurn {
+            id: "older-turn".to_string(),
+            items: Vec::new(),
+            status: AppServerTurnStatus::Completed,
+            error: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+        }],
+        ReplayKind::ThreadSnapshot,
+    );
+
+    assert_eq!(chat.pending_steers.len(), 1);
+    assert_no_submit_op(&mut op_rx);
+
+    assert_eq!(chat.pending_steers.len(), 1);
+    assert!(chat.rejected_steers_queue.is_empty());
+    assert_no_submit_op(&mut op_rx);
+}
+
+#[tokio::test]
+async fn replayed_completion_retries_matching_pending_steers_without_front_match() {
+    let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.on_task_started();
+    chat.restored_active_turn_id = Some("active-turn".to_string());
+
+    let mut other_turn = pending_steer("other turn");
+    other_turn.turn_id = Some("other-turn".to_string());
+    let mut active_turn = pending_steer("active turn");
+    active_turn.turn_id = Some("active-turn".to_string());
+    chat.pending_steers.push_back(other_turn);
+    chat.pending_steers
+        .push_back(pending_steer("ownerless turn"));
+    chat.pending_steers.push_back(active_turn);
+
+    chat.handle_turn_completed_notification(
+        TurnCompletedNotification {
+            thread_id: chat.thread_id.map(|id| id.to_string()).unwrap_or_default(),
+            turn: AppServerTurn {
+                id: "active-turn".to_string(),
+                items: Vec::new(),
+                status: AppServerTurnStatus::Completed,
+                error: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
+            },
+        },
+        Some(ReplayKind::ThreadSnapshot),
+    );
+
+    let mut expected_remaining = pending_steer("other turn");
+    expected_remaining.turn_id = Some("other-turn".to_string());
+    assert_eq!(chat.pending_steers, VecDeque::from([expected_remaining]));
+    match next_submit_op(&mut op_rx) {
+        Op::UserTurn { items, .. } => assert_eq!(
+            items,
+            vec![UserInput::Text {
+                text: "ownerless turn\nactive turn".to_string(),
+                text_elements: Vec::new(),
+            }]
+        ),
+        other => panic!("expected queued pending steers to submit, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn replayed_in_progress_turn_is_captured_as_active_turn() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+
+    chat.replay_thread_turns(
+        vec![AppServerTurn {
+            id: "active-turn".to_string(),
+            items: Vec::new(),
+            status: AppServerTurnStatus::InProgress,
+            error: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+        }],
+        ReplayKind::ThreadSnapshot,
+    );
+
+    let input_state = chat
+        .capture_thread_input_state()
+        .expect("expected thread input state");
+    assert_eq!(input_state.active_turn_id.as_deref(), Some("active-turn"));
+    assert_eq!(chat.restored_active_turn_id.as_deref(), Some("active-turn"));
+
+    chat.handle_server_notification(
+        ServerNotification::TurnStarted(TurnStartedNotification {
+            thread_id: "thread-1".to_string(),
+            turn: AppServerTurn {
+                id: "older-turn".to_string(),
+                items: Vec::new(),
+                status: AppServerTurnStatus::InProgress,
+                error: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
+            },
+        }),
+        Some(ReplayKind::ThreadSnapshot),
+    );
+
+    assert_eq!(chat.last_turn_id.as_deref(), Some("active-turn"));
+}
+
+#[tokio::test]
+async fn replayed_user_message_acknowledges_pending_steer_only_for_restored_turn() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let mut pending = pending_steer("already committed");
+    pending.turn_id = Some("active-turn".to_string());
+    chat.pending_steers.push_back(pending);
+    chat.restored_active_turn_id = Some("active-turn".to_string());
+
+    let user_message = || AppServerThreadItem::UserMessage {
+        id: "user-message".to_string(),
+        content: vec![AppServerUserInput::Text {
+            text: "already committed".to_string(),
+            text_elements: Vec::new(),
+        }],
+    };
+
+    chat.replay_thread_item(
+        user_message(),
+        "older-turn".to_string(),
+        ReplayKind::ThreadSnapshot,
+    );
+    assert_eq!(chat.pending_steers.len(), 1);
+
+    chat.replay_thread_item(
+        user_message(),
+        "active-turn".to_string(),
+        ReplayKind::ThreadSnapshot,
+    );
+    assert!(chat.pending_steers.is_empty());
+}
+
+#[tokio::test]
+async fn replayed_steer_rejection_queues_matching_pending_steer() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let mut pending = pending_steer("retry after rejection");
+    pending.turn_id = Some("active-turn".to_string());
+    chat.pending_steers.push_back(pending);
+    chat.restored_active_turn_id = Some("active-turn".to_string());
+
+    chat.handle_server_notification(
+        ServerNotification::Error(ErrorNotification {
+            error: AppServerTurnError {
+                message: "cannot steer this turn".to_string(),
+                codex_error_info: Some(
+                    codex_app_server_protocol::CodexErrorInfo::ActiveTurnNotSteerable {
+                        turn_kind: codex_app_server_protocol::NonSteerableTurnKind::Review,
+                    },
+                ),
+                additional_details: None,
+            },
+            will_retry: false,
+            thread_id: "thread-1".to_string(),
+            turn_id: "active-turn".to_string(),
+        }),
+        Some(ReplayKind::ThreadSnapshot),
+    );
+
+    assert!(chat.pending_steers.is_empty());
+    assert_eq!(
+        chat.queued_user_message_texts(),
+        vec!["retry after rejection"]
+    );
 }
 
 #[tokio::test]

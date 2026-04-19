@@ -892,6 +892,9 @@ pub(crate) struct ChatWidget {
     // The bottom pane shows these above queued drafts until core records the
     // corresponding user message item.
     pending_steers: VecDeque<PendingSteer>,
+    // Active turn captured with restored input state. Replayed terminal/user-message events can
+    // only mutate restored queues when they match this id.
+    restored_active_turn_id: Option<String>,
     // When set, the next interrupt should resubmit all pending steers as one
     // fresh user turn instead of restoring them into the composer.
     submit_pending_steers_after_interrupt: bool,
@@ -1067,9 +1070,10 @@ impl ThreadComposerState {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ThreadInputState {
     composer: Option<ThreadComposerState>,
-    pending_steers: VecDeque<UserMessage>,
+    pending_steers: VecDeque<PendingSteer>,
     rejected_steers_queue: VecDeque<UserMessage>,
     queued_user_messages: VecDeque<UserMessage>,
+    active_turn_id: Option<String>,
     current_collaboration_mode: CollaborationMode,
     active_collaboration_mask: Option<CollaborationModeMask>,
     task_running: bool,
@@ -1102,9 +1106,11 @@ impl From<&str> for UserMessage {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct PendingSteer {
     user_message: UserMessage,
     compare_key: PendingSteerCompareKey,
+    turn_id: Option<String>,
 }
 
 pub(crate) fn create_initial_user_message(
@@ -1981,6 +1987,7 @@ impl ChatWidget {
         self.session_network_proxy = event.network_proxy.clone();
         self.thread_id = Some(event.session_id);
         self.last_turn_id = None;
+        self.restored_active_turn_id = None;
         self.thread_name = event.thread_name.clone();
         self.forked_from = event.forked_from_id;
         self.current_rollout_path = event.rollout_path.clone();
@@ -2430,10 +2437,14 @@ impl ChatWidget {
         self.unified_exec_wait_streak = None;
         self.request_redraw();
 
-        let had_pending_steers = !self.pending_steers.is_empty();
+        let had_unacknowledged_pending_steers =
+            !from_replay && self.queue_unacknowledged_pending_steers();
         self.refresh_pending_input_preview();
 
-        if !from_replay && !self.has_queued_follow_up_messages() && !had_pending_steers {
+        if !from_replay
+            && !self.has_queued_follow_up_messages()
+            && !had_unacknowledged_pending_steers
+        {
             self.maybe_prompt_plan_implementation();
         }
         // Keep this flag for replayed completion events so a subsequent live TurnComplete can
@@ -2524,6 +2535,102 @@ impl ChatWidget {
 
     fn has_queued_follow_up_messages(&self) -> bool {
         !self.rejected_steers_queue.is_empty() || !self.queued_user_messages.is_empty()
+    }
+
+    fn queue_unacknowledged_pending_steers(&mut self) -> bool {
+        if self.pending_steers.is_empty() {
+            return false;
+        }
+        self.rejected_steers_queue.extend(
+            self.pending_steers
+                .drain(..)
+                .map(|pending| pending.user_message),
+        );
+        true
+    }
+
+    fn queue_unacknowledged_pending_steers_for_turn(&mut self, turn_id: &str) -> bool {
+        let mut queued = false;
+        let pending_steers = std::mem::take(&mut self.pending_steers);
+        for pending in pending_steers {
+            if pending
+                .turn_id
+                .as_deref()
+                .is_none_or(|pending_turn_id| pending_turn_id == turn_id)
+            {
+                self.rejected_steers_queue.push_back(pending.user_message);
+                queued = true;
+            } else {
+                self.pending_steers.push_back(pending);
+            }
+        }
+        queued
+    }
+
+    fn replayed_turn_matches_restored_active_turn(&self, turn_id: &str) -> bool {
+        self.restored_active_turn_id.as_deref() == Some(turn_id)
+    }
+
+    fn replayed_turn_is_stale_for_restored_input(&self, turn_id: &str) -> bool {
+        self.restored_active_turn_id
+            .as_deref()
+            .is_some_and(|active_turn_id| active_turn_id != turn_id)
+    }
+
+    fn clear_restored_active_turn_if_matches(&mut self, turn_id: &str) {
+        if self.replayed_turn_matches_restored_active_turn(turn_id) {
+            self.restored_active_turn_id = None;
+        }
+    }
+
+    fn restore_pending_messages_after_replayed_incomplete_turn(&mut self) {
+        self.finalize_turn();
+        if let Some(combined) = self.drain_pending_messages_for_restore() {
+            self.restore_user_message_to_composer(combined);
+        }
+        self.refresh_pending_input_preview();
+        self.request_redraw();
+    }
+
+    fn on_user_message_event_reconciling_pending_steer(
+        &mut self,
+        event: UserMessageEvent,
+        compare_key: PendingSteerCompareKey,
+        turn_id: Option<&str>,
+    ) {
+        let rendered = Self::rendered_user_message_event_from_event(&event);
+        if self.pending_steers.front().is_some_and(|pending| {
+            pending.compare_key == compare_key
+                && turn_id.is_none_or(|turn_id| {
+                    pending
+                        .turn_id
+                        .as_deref()
+                        .is_none_or(|pending_turn_id| pending_turn_id == turn_id)
+                })
+        }) {
+            if let Some(pending) = self.pending_steers.pop_front() {
+                self.refresh_pending_input_preview();
+                let pending_event = UserMessageEvent {
+                    message: pending.user_message.text,
+                    images: Some(pending.user_message.remote_image_urls),
+                    local_images: pending
+                        .user_message
+                        .local_images
+                        .into_iter()
+                        .map(|image| image.path)
+                        .collect(),
+                    text_elements: pending.user_message.text_elements,
+                };
+                self.on_user_message_event(pending_event);
+            } else if self.last_rendered_user_message_event.as_ref() != Some(&rendered) {
+                tracing::warn!(
+                    "pending steer matched compare key but queue was empty when rendering committed user message"
+                );
+                self.on_user_message_event(event);
+            }
+        } else if self.last_rendered_user_message_event.as_ref() != Some(&rendered) {
+            self.on_user_message_event(event);
+        }
     }
 
     fn pop_next_queued_user_message(&mut self) -> Option<UserMessage> {
@@ -2848,6 +2955,7 @@ impl ChatWidget {
 
     fn on_server_overloaded_error(&mut self, message: String) {
         self.submit_pending_steers_after_interrupt = false;
+        self.queue_unacknowledged_pending_steers();
         self.finalize_turn();
 
         let message = if message.trim().is_empty() {
@@ -2863,6 +2971,7 @@ impl ChatWidget {
 
     fn on_error(&mut self, message: String) {
         self.submit_pending_steers_after_interrupt = false;
+        self.queue_unacknowledged_pending_steers();
         self.finalize_turn();
         self.add_to_history(history_cell::new_error_event(message));
         self.request_redraw();
@@ -3251,13 +3360,13 @@ impl ChatWidget {
         };
         Some(ThreadInputState {
             composer: composer.has_content().then_some(composer),
-            pending_steers: self
-                .pending_steers
-                .iter()
-                .map(|pending| pending.user_message.clone())
-                .collect(),
+            pending_steers: self.pending_steers.clone(),
             rejected_steers_queue: self.rejected_steers_queue.clone(),
             queued_user_messages: self.queued_user_messages.clone(),
+            active_turn_id: self
+                .last_turn_id
+                .clone()
+                .filter(|_| self.agent_turn_running || self.bottom_pane.is_task_running()),
             current_collaboration_mode: self.current_collaboration_mode.clone(),
             active_collaboration_mask: self.active_collaboration_mask.clone(),
             task_running: self.bottom_pane.is_task_running(),
@@ -3271,6 +3380,7 @@ impl ChatWidget {
             self.current_collaboration_mode = input_state.current_collaboration_mode;
             self.active_collaboration_mask = input_state.active_collaboration_mask;
             self.agent_turn_running = input_state.agent_turn_running;
+            self.restored_active_turn_id = input_state.active_turn_id.clone();
             self.update_collaboration_mode_indicator();
             self.refresh_model_dependent_surfaces();
             if let Some(composer) = input_state.composer {
@@ -3298,22 +3408,12 @@ impl ChatWidget {
                 );
                 self.bottom_pane.set_composer_pending_pastes(Vec::new());
             }
-            self.pending_steers = input_state
-                .pending_steers
-                .into_iter()
-                .map(|user_message| PendingSteer {
-                    compare_key: PendingSteerCompareKey {
-                        message: user_message.text.clone(),
-                        image_count: user_message.local_images.len()
-                            + user_message.remote_image_urls.len(),
-                    },
-                    user_message,
-                })
-                .collect();
+            self.pending_steers = input_state.pending_steers;
             self.rejected_steers_queue = input_state.rejected_steers_queue;
             self.queued_user_messages = input_state.queued_user_messages;
         } else {
             self.agent_turn_running = false;
+            self.restored_active_turn_id = None;
             self.pending_steers.clear();
             self.rejected_steers_queue.clear();
             self.set_remote_image_urls(Vec::new());
@@ -4930,6 +5030,7 @@ impl ChatWidget {
             queued_user_messages: VecDeque::new(),
             rejected_steers_queue: VecDeque::new(),
             pending_steers: VecDeque::new(),
+            restored_active_turn_id: None,
             submit_pending_steers_after_interrupt: false,
             queued_message_edit_binding,
             show_welcome_banner: is_first_run,
@@ -5140,8 +5241,8 @@ impl ChatWidget {
                     {
                         return;
                     }
-                    let should_submit_now =
-                        self.is_session_configured() && !self.is_plan_streaming_in_tui();
+                    let should_submit_now = self.is_session_configured()
+                        && !self.should_queue_submitted_user_message(&user_message.text);
                     if should_submit_now {
                         // Submitted is emitted when user submits.
                         // Reset any reasoning header only when we are actually submitting a turn.
@@ -5368,6 +5469,19 @@ impl ChatWidget {
         }
     }
 
+    fn should_queue_submitted_user_message(&self, text: &str) -> bool {
+        self.is_plan_streaming_in_tui()
+            || (self.only_user_shell_commands_running() && !text.trim_start().starts_with('!'))
+    }
+
+    fn only_user_shell_commands_running(&self) -> bool {
+        !self.running_commands.is_empty()
+            && self
+                .running_commands
+                .values()
+                .all(|command| command.source == ExecCommandSource::UserShell)
+    }
+
     fn submit_user_message(&mut self, user_message: UserMessage) {
         if !self.is_session_configured() {
             tracing::warn!("cannot submit user message before session is configured; queueing");
@@ -5383,6 +5497,16 @@ impl ChatWidget {
             mention_bindings,
         } = user_message;
         if text.is_empty() && local_images.is_empty() && remote_image_urls.is_empty() {
+            return;
+        }
+        if self.should_queue_submitted_user_message(&text) {
+            self.queue_user_message(UserMessage {
+                text,
+                local_images,
+                remote_image_urls,
+                text_elements,
+                mention_bindings,
+            });
             return;
         }
         if (!local_images.is_empty() || !remote_image_urls.is_empty())
@@ -5565,6 +5689,7 @@ impl ChatWidget {
                 mention_bindings: mention_bindings.clone(),
             },
             compare_key: Self::pending_steer_compare_key_from_items(&items),
+            turn_id: self.last_turn_id.clone(),
         });
         let personality = self
             .config
@@ -5696,6 +5821,9 @@ impl ChatWidget {
                 duration_ms,
             } = turn;
             if matches!(status, TurnStatus::InProgress) {
+                self.restored_active_turn_id
+                    .get_or_insert_with(|| turn_id.clone());
+                self.last_turn_id = Some(turn_id.clone());
                 self.last_non_retry_error = None;
                 self.on_task_started();
             }
@@ -5756,41 +5884,15 @@ impl ChatWidget {
                 else {
                     unreachable!("user message item should convert to a user message event");
                 };
-                if from_replay {
+                let compare_key = Self::pending_steer_compare_key_from_items(&user_message.content);
+                if from_replay && !self.replayed_turn_matches_restored_active_turn(&turn_id) {
                     self.on_user_message_event(event);
                 } else {
-                    let rendered = Self::rendered_user_message_event_from_event(&event);
-                    let compare_key =
-                        Self::pending_steer_compare_key_from_items(&user_message.content);
-                    if self
-                        .pending_steers
-                        .front()
-                        .is_some_and(|pending| pending.compare_key == compare_key)
-                    {
-                        if let Some(pending) = self.pending_steers.pop_front() {
-                            self.refresh_pending_input_preview();
-                            let pending_event = UserMessageEvent {
-                                message: pending.user_message.text,
-                                images: Some(pending.user_message.remote_image_urls),
-                                local_images: pending
-                                    .user_message
-                                    .local_images
-                                    .into_iter()
-                                    .map(|image| image.path)
-                                    .collect(),
-                                text_elements: pending.user_message.text_elements,
-                            };
-                            self.on_user_message_event(pending_event);
-                        } else if self.last_rendered_user_message_event.as_ref() != Some(&rendered)
-                        {
-                            tracing::warn!(
-                                "pending steer matched compare key but queue was empty when rendering committed user message"
-                            );
-                            self.on_user_message_event(event);
-                        }
-                    } else if self.last_rendered_user_message_event.as_ref() != Some(&rendered) {
-                        self.on_user_message_event(event);
-                    }
+                    self.on_user_message_event_reconciling_pending_steer(
+                        event,
+                        compare_key,
+                        Some(&turn_id),
+                    );
                 }
             }
             ThreadItem::AgentMessage {
@@ -6133,7 +6235,11 @@ impl ChatWidget {
                 }
             }
             ServerNotification::TurnStarted(notification) => {
-                self.last_turn_id = Some(notification.turn.id);
+                let turn_id = notification.turn.id;
+                if from_replay && self.replayed_turn_is_stale_for_restored_input(&turn_id) {
+                    return;
+                }
+                self.last_turn_id = Some(turn_id);
                 self.last_non_retry_error = None;
                 if !matches!(replay_kind, Some(ReplayKind::ResumeInitialMessages)) {
                     self.on_task_started();
@@ -6211,6 +6317,28 @@ impl ChatWidget {
                             notification.error.message,
                             notification.error.additional_details,
                         );
+                    }
+                } else if from_replay {
+                    self.last_non_retry_error = None;
+                    if self.replayed_turn_is_stale_for_restored_input(&notification.turn_id) {
+                        return;
+                    }
+                    if matches!(
+                        notification.error.codex_error_info,
+                        Some(AppServerCodexErrorInfo::ActiveTurnNotSteerable { .. })
+                    ) {
+                        if self.pending_steers.front().is_some_and(|pending| {
+                            pending.turn_id.as_deref().is_none_or(|pending_turn_id| {
+                                pending_turn_id == notification.turn_id
+                            })
+                        }) {
+                            self.enqueue_rejected_steer();
+                        }
+                    } else {
+                        self.queue_unacknowledged_pending_steers_for_turn(&notification.turn_id);
+                        self.finalize_turn();
+                        self.request_redraw();
+                        self.clear_restored_active_turn_if_matches(&notification.turn_id);
                     }
                 } else {
                     self.last_non_retry_error = Some((
@@ -6393,16 +6521,50 @@ impl ChatWidget {
         notification: TurnCompletedNotification,
         replay_kind: Option<ReplayKind>,
     ) {
+        let from_replay = replay_kind.is_some();
+        let turn_id = notification.turn.id.clone();
+        let replayed_turn_matches_restored_active_turn =
+            from_replay && self.replayed_turn_matches_restored_active_turn(&turn_id);
+        if from_replay && self.replayed_turn_is_stale_for_restored_input(&turn_id) {
+            return;
+        }
+
         match notification.turn.status {
             TurnStatus::Completed => {
                 self.last_non_retry_error = None;
-                self.on_task_complete(/*last_agent_message*/ None, replay_kind.is_some())
+                if replayed_turn_matches_restored_active_turn {
+                    self.queue_unacknowledged_pending_steers_for_turn(&turn_id);
+                }
+                self.on_task_complete(/*last_agent_message*/ None, from_replay);
+                self.clear_restored_active_turn_if_matches(&turn_id);
             }
             TurnStatus::Interrupted => {
                 self.last_non_retry_error = None;
-                self.on_interrupted_turn(TurnAbortReason::Interrupted);
+                if from_replay {
+                    if replayed_turn_matches_restored_active_turn {
+                        self.restore_pending_messages_after_replayed_incomplete_turn();
+                        self.clear_restored_active_turn_if_matches(&turn_id);
+                    } else {
+                        self.finalize_turn();
+                        self.request_redraw();
+                    }
+                } else {
+                    self.on_interrupted_turn(TurnAbortReason::Interrupted);
+                }
             }
             TurnStatus::Failed => {
+                if from_replay {
+                    if replayed_turn_matches_restored_active_turn {
+                        self.last_non_retry_error = None;
+                        self.restore_pending_messages_after_replayed_incomplete_turn();
+                        self.clear_restored_active_turn_if_matches(&turn_id);
+                    } else {
+                        self.last_non_retry_error = None;
+                        self.finalize_turn();
+                        self.request_redraw();
+                    }
+                    return;
+                }
                 if let Some(error) = notification.turn.error {
                     if self.last_non_retry_error.as_ref()
                         == Some(&(notification.turn.id.clone(), error.message.clone()))
@@ -6731,7 +6893,15 @@ impl ChatWidget {
                 message,
                 codex_error_info,
             }) => {
-                if codex_error_info
+                if from_replay {
+                    if !matches!(
+                        codex_error_info,
+                        Some(CoreCodexErrorInfo::ActiveTurnNotSteerable { .. })
+                    ) {
+                        self.finalize_turn();
+                        self.request_redraw();
+                    }
+                } else if codex_error_info
                     .as_ref()
                     .is_some_and(|info| self.handle_steer_rejected_error(info))
                 {
@@ -6904,37 +7074,12 @@ impl ChatWidget {
                     let EventMsg::UserMessage(event) = item.as_legacy_event() else {
                         unreachable!("user message item should convert to a legacy user message");
                     };
-                    let rendered = Self::rendered_user_message_event_from_event(&event);
-                    let compare_key = Self::pending_steer_compare_key_from_item(item);
-                    if self
-                        .pending_steers
-                        .front()
-                        .is_some_and(|pending| pending.compare_key == compare_key)
-                    {
-                        if let Some(pending) = self.pending_steers.pop_front() {
-                            self.refresh_pending_input_preview();
-                            let pending_event = UserMessageEvent {
-                                message: pending.user_message.text,
-                                images: Some(pending.user_message.remote_image_urls),
-                                local_images: pending
-                                    .user_message
-                                    .local_images
-                                    .into_iter()
-                                    .map(|image| image.path)
-                                    .collect(),
-                                text_elements: pending.user_message.text_elements,
-                            };
-                            self.on_user_message_event(pending_event);
-                        } else if self.last_rendered_user_message_event.as_ref() != Some(&rendered)
-                        {
-                            tracing::warn!(
-                                "pending steer matched compare key but queue was empty when rendering committed user message"
-                            );
-                            self.on_user_message_event(event);
-                        }
-                    } else if self.last_rendered_user_message_event.as_ref() != Some(&rendered) {
-                        self.on_user_message_event(event);
-                    }
+                    let compare_key = Self::pending_steer_compare_key_from_items(&item.content);
+                    self.on_user_message_event_reconciling_pending_steer(
+                        event,
+                        compare_key,
+                        /*turn_id*/ None,
+                    );
                 }
                 if let codex_protocol::items::TurnItem::Plan(plan_item) = &item {
                     self.on_plan_item_completed(plan_item.text.clone());
