@@ -360,6 +360,7 @@ use crate::text_formatting::truncate_text;
 use crate::tui::FrameRequester;
 mod interrupts;
 use self::interrupts::InterruptManager;
+mod keymap_picker;
 mod session_header;
 use self::session_header::SessionHeader;
 mod skills;
@@ -10963,18 +10964,6 @@ impl ChatWidget {
     /// runtime overrides applied via TUI, e.g., model or approval policy).
     pub(crate) fn config_ref(&self) -> &Config {
         &self.config
-    }
-
-    #[cfg(test)]
-    pub(crate) fn apply_keymap_update(
-        &mut self,
-        keymap_config: codex_config::types::TuiKeymap,
-        runtime_keymap: &RuntimeKeymap,
-    ) {
-        self.config.tui_keymap = keymap_config;
-        self.copy_last_response_binding = runtime_keymap.app.copy.clone();
-        self.bottom_pane.set_keymap_bindings(runtime_keymap);
-        self.request_redraw();
     }
 
     #[cfg(test)]
