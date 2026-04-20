@@ -289,7 +289,7 @@ struct GuardianApprovalsMode {
 fn guardian_approvals_mode() -> GuardianApprovalsMode {
     GuardianApprovalsMode {
         approval_policy: AskForApproval::OnRequest,
-        approvals_reviewer: ApprovalsReviewer::GuardianSubagent,
+        approvals_reviewer: ApprovalsReviewer::AutoReview,
         sandbox_policy: SandboxPolicy::new_workspace_write_policy(),
     }
 }
@@ -1381,7 +1381,7 @@ impl App {
                     &mut feature_config,
                     guardian_approvals_preset.approval_policy,
                     "Failed to enable Auto-review",
-                    "failed to set guardian approvals approval policy on staged config",
+                    "failed to set auto-review approval policy on staged config",
                 ) {
                     continue;
                 }
@@ -1389,7 +1389,7 @@ impl App {
                     &mut feature_config,
                     guardian_approvals_preset.sandbox_policy.clone(),
                     "Failed to enable Auto-review",
-                    "failed to set guardian approvals sandbox policy on staged config",
+                    "failed to set auto-review sandbox policy on staged config",
                 ) {
                     continue;
                 }
@@ -1450,7 +1450,7 @@ impl App {
         {
             tracing::error!(
                 error = %err,
-                "failed to set guardian approvals sandbox policy on chat config"
+                "failed to set auto-review sandbox policy on chat config"
             );
             self.chat_widget
                 .add_error_message(format!("Failed to enable Auto-review: {err}"));
@@ -8734,8 +8734,8 @@ mod tests {
         assert!(rendered.contains("Permissions updated to Auto-review"));
 
         let config = std::fs::read_to_string(codex_home.path().join("config.toml"))?;
-        assert!(config.contains("guardian_approval = true"));
-        assert!(config.contains("approvals_reviewer = \"guardian_subagent\""));
+        assert!(config.contains("auto_review = true"));
+        assert!(config.contains("approvals_reviewer = \"auto_review\""));
         assert!(config.contains("approval_policy = \"on-request\""));
         assert!(config.contains("sandbox_mode = \"workspace-write\""));
         Ok(())
@@ -8760,9 +8760,9 @@ mod tests {
             .set_enabled(Feature::GuardianApproval, /*enabled*/ true)?;
         app.chat_widget
             .set_feature_enabled(Feature::GuardianApproval, /*enabled*/ true);
-        app.config.approvals_reviewer = ApprovalsReviewer::GuardianSubagent;
+        app.config.approvals_reviewer = ApprovalsReviewer::AutoReview;
         app.chat_widget
-            .set_approvals_reviewer(ApprovalsReviewer::GuardianSubagent);
+            .set_approvals_reviewer(ApprovalsReviewer::AutoReview);
         app.config
             .permissions
             .approval_policy
@@ -8826,6 +8826,7 @@ mod tests {
 
         let config = std::fs::read_to_string(codex_home.path().join("config.toml"))?;
         assert!(!config.contains("guardian_approval = true"));
+        assert!(!config.contains("auto_review = true"));
         assert!(!config.contains("approvals_reviewer ="));
         assert!(config.contains("approval_policy = \"on-request\""));
         assert!(config.contains("sandbox_mode = \"workspace-write\""));
@@ -8893,8 +8894,8 @@ mod tests {
         );
 
         let config = std::fs::read_to_string(codex_home.path().join("config.toml"))?;
-        assert!(config.contains("approvals_reviewer = \"guardian_subagent\""));
-        assert!(config.contains("guardian_approval = true"));
+        assert!(config.contains("approvals_reviewer = \"auto_review\""));
+        assert!(config.contains("auto_review = true"));
         assert!(config.contains("approval_policy = \"on-request\""));
         assert!(config.contains("sandbox_mode = \"workspace-write\""));
         Ok(())
@@ -8955,6 +8956,7 @@ mod tests {
 
         let config = std::fs::read_to_string(codex_home.path().join("config.toml"))?;
         assert!(!config.contains("guardian_approval = true"));
+        assert!(!config.contains("auto_review = true"));
         assert!(!config.contains("approvals_reviewer ="));
         Ok(())
     }
@@ -9025,7 +9027,7 @@ mod tests {
         );
         assert_eq!(
             profile_config.get("approvals_reviewer"),
-            Some(&TomlValue::String("guardian_subagent".to_string()))
+            Some(&TomlValue::String("auto_review".to_string()))
         );
         Ok(())
     }
@@ -9059,9 +9061,9 @@ guardian_approval = true
             .set_enabled(Feature::GuardianApproval, /*enabled*/ true)?;
         app.chat_widget
             .set_feature_enabled(Feature::GuardianApproval, /*enabled*/ true);
-        app.config.approvals_reviewer = ApprovalsReviewer::GuardianSubagent;
+        app.config.approvals_reviewer = ApprovalsReviewer::AutoReview;
         app.chat_widget
-            .set_approvals_reviewer(ApprovalsReviewer::GuardianSubagent);
+            .set_approvals_reviewer(ApprovalsReviewer::AutoReview);
 
         app.update_feature_flags(vec![(Feature::GuardianApproval, false)])
             .await;
@@ -9108,6 +9110,7 @@ guardian_approval = true
 
         let config = std::fs::read_to_string(codex_home.path().join("config.toml"))?;
         assert!(!config.contains("guardian_approval = true"));
+        assert!(!config.contains("auto_review = true"));
         assert!(!config.contains("guardian_subagent"));
         assert_eq!(
             toml::from_str::<TomlValue>(&config)?
@@ -9126,7 +9129,7 @@ guardian_approval = true
         app.config.codex_home = codex_home.path().to_path_buf().abs();
         app.active_profile = Some("guardian".to_string());
         let config_toml_path = codex_home.path().join("config.toml").abs();
-        let config_toml = "profile = \"guardian\"\napprovals_reviewer = \"guardian_subagent\"\n\n[features]\nguardian_approval = true\n";
+        let config_toml = "profile = \"guardian\"\napprovals_reviewer = \"auto_review\"\n\n[features]\nauto_review = true\n";
         std::fs::write(config_toml_path.as_path(), config_toml)?;
         let user_config = toml::from_str::<TomlValue>(config_toml)?;
         app.config.config_layer_stack = app
@@ -9138,9 +9141,9 @@ guardian_approval = true
             .set_enabled(Feature::GuardianApproval, /*enabled*/ true)?;
         app.chat_widget
             .set_feature_enabled(Feature::GuardianApproval, /*enabled*/ true);
-        app.config.approvals_reviewer = ApprovalsReviewer::GuardianSubagent;
+        app.config.approvals_reviewer = ApprovalsReviewer::AutoReview;
         app.chat_widget
-            .set_approvals_reviewer(ApprovalsReviewer::GuardianSubagent);
+            .set_approvals_reviewer(ApprovalsReviewer::AutoReview);
 
         app.update_feature_flags(vec![(Feature::GuardianApproval, false)])
             .await;
@@ -9152,13 +9155,10 @@ guardian_approval = true
                 .features
                 .enabled(Feature::GuardianApproval)
         );
-        assert_eq!(
-            app.config.approvals_reviewer,
-            ApprovalsReviewer::GuardianSubagent
-        );
+        assert_eq!(app.config.approvals_reviewer, ApprovalsReviewer::AutoReview);
         assert_eq!(
             app.chat_widget.config_ref().approvals_reviewer,
-            ApprovalsReviewer::GuardianSubagent
+            ApprovalsReviewer::AutoReview
         );
         assert!(
             op_rx.try_recv().is_err(),
@@ -9177,12 +9177,12 @@ guardian_approval = true
         );
 
         let config = std::fs::read_to_string(codex_home.path().join("config.toml"))?;
-        assert!(config.contains("guardian_approval = true"));
+        assert!(config.contains("auto_review = true"));
         assert_eq!(
             toml::from_str::<TomlValue>(&config)?
                 .as_table()
                 .and_then(|table| table.get("approvals_reviewer")),
-            Some(&TomlValue::String("guardian_subagent".to_string()))
+            Some(&TomlValue::String("auto_review".to_string()))
         );
         Ok(())
     }
