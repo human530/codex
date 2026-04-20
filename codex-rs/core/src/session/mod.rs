@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::fmt::Debug;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -21,6 +22,8 @@ use crate::config::ManagedFeatures;
 use crate::connectors;
 use crate::default_skill_metadata_budget;
 use crate::exec_policy::ExecPolicyManager;
+use crate::goals::GoalAccountingState;
+use crate::goals::GoalWallClockAccountingState;
 use crate::installation_id::resolve_installation_id;
 use crate::parse_turn_item;
 use crate::path_utils::normalize_for_native_workdir;
@@ -2865,7 +2868,6 @@ impl Session {
     }
 
     /// Queue response items to be injected into the next active turn created for this session.
-    #[cfg(test)]
     pub(crate) async fn queue_response_items_for_next_turn(&self, items: Vec<ResponseInputItem>) {
         if items.is_empty() {
             return;
@@ -2877,6 +2879,17 @@ impl Session {
 
     pub(crate) async fn take_queued_response_items_for_next_turn(&self) -> Vec<ResponseInputItem> {
         std::mem::take(&mut *self.idle_pending_input.lock().await)
+    }
+
+    pub(crate) async fn clear_queued_goal_continuations_for_next_turn(&self) {
+        self.idle_pending_input
+            .lock()
+            .await
+            .retain(|item| !crate::goals::is_goal_continuation_item(item));
+    }
+
+    pub(crate) async fn has_active_turn(&self) -> bool {
+        self.active_turn.lock().await.is_some()
     }
 
     pub(crate) async fn has_queued_response_items_for_next_turn(&self) -> bool {
@@ -2912,6 +2925,9 @@ impl Session {
         if has_active_turn {
             self.abort_all_tasks(TurnAbortReason::Interrupted).await;
         } else {
+            if let Err(err) = self.pause_active_thread_goal_for_interrupt().await {
+                warn!("failed to pause active goal after idle interrupt: {err}");
+            }
             self.cancel_mcp_startup().await;
         }
     }

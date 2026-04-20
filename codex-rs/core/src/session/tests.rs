@@ -53,8 +53,10 @@ use codex_protocol::request_permissions::RequestPermissionProfile;
 use tracing::Span;
 
 use crate::RolloutRecorderParams;
+use crate::goals::SetGoalRequest;
 use crate::rollout::policy::EventPersistenceMode;
 use crate::rollout::recorder::RolloutRecorder;
+use crate::state::ActiveTurn;
 use crate::state::TaskKind;
 use crate::tasks::SessionTask;
 use crate::tasks::SessionTaskContext;
@@ -122,9 +124,12 @@ use core_test_support::PathBufExt;
 use core_test_support::context_snapshot;
 use core_test_support::context_snapshot::ContextSnapshotOptions;
 use core_test_support::context_snapshot::ContextSnapshotRenderMode;
+use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
+use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_sse_once;
+use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
 use core_test_support::test_codex::test_codex;
@@ -161,6 +166,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration as StdDuration;
 
 mod guardian_tests;
@@ -3303,6 +3309,11 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         mailbox,
         mailbox_rx: Mutex::new(mailbox_rx),
         idle_pending_input: Mutex::new(Vec::new()),
+        thread_goal_state_db: Mutex::new(None),
+        thread_goal_may_exist: AtomicBool::new(false),
+        thread_goal_cache: Mutex::new(None),
+        thread_goal_wall_clock_accounting: crate::goals::GoalWallClockAccountingState::new(),
+        goal_continuation_lock: Mutex::new(()),
         guardian_review_session: crate::guardian::GuardianReviewSessionManager::default(),
         services,
         js_repl,
@@ -4273,6 +4284,11 @@ where
         mailbox,
         mailbox_rx: Mutex::new(mailbox_rx),
         idle_pending_input: Mutex::new(Vec::new()),
+        thread_goal_state_db: Mutex::new(None),
+        thread_goal_may_exist: AtomicBool::new(false),
+        thread_goal_cache: Mutex::new(None),
+        thread_goal_wall_clock_accounting: crate::goals::GoalWallClockAccountingState::new(),
+        goal_continuation_lock: Mutex::new(()),
         guardian_review_session: crate::guardian::GuardianReviewSessionManager::default(),
         services,
         js_repl,
@@ -4296,6 +4312,52 @@ pub(crate) async fn make_session_and_context_with_dynamic_tools_and_rx(
         |_config| {},
     )
     .await
+}
+
+async fn make_goal_session_and_context_with_rx() -> (
+    Arc<Session>,
+    Arc<TurnContext>,
+    async_channel::Receiver<Event>,
+) {
+    let (session, turn_context, rx) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config
+                .features
+                .enable(Feature::Goals)
+                .expect("goal mode should be enableable in tests");
+        },
+    )
+    .await;
+    upsert_goal_test_thread(session.as_ref()).await;
+    (session, turn_context, rx)
+}
+
+async fn upsert_goal_test_thread(session: &Session) {
+    let config = session.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await
+    .expect("goal test state db should initialize");
+    let mut builder = codex_state::ThreadMetadataBuilder::new(
+        session.conversation_id,
+        config
+            .codex_home
+            .join("goal-test-rollout.jsonl")
+            .to_path_buf(),
+        chrono::Utc::now(),
+        SessionSource::Cli,
+    );
+    builder.cwd = config.cwd.to_path_buf();
+    builder.model_provider = Some(config.model_provider_id.clone());
+    let metadata = builder.build(config.model_provider_id.as_str());
+    state_db
+        .upsert_thread(&metadata)
+        .await
+        .expect("goal test thread should be upserted");
 }
 
 async fn make_agent_identity_session_and_context_with_rx(
@@ -5638,6 +5700,36 @@ impl SessionTask for NeverEndingTask {
     }
 }
 
+struct TokenUsageOnAbortTask {
+    token_usage: TokenUsage,
+}
+
+impl SessionTask for TokenUsageOnAbortTask {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Regular
+    }
+
+    fn span_name(&self) -> &'static str {
+        "session_task.token_usage_on_abort"
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        _session: Arc<SessionTaskContext>,
+        _ctx: Arc<TurnContext>,
+        _input: Vec<UserInput>,
+        _cancellation_token: CancellationToken,
+    ) -> Option<String> {
+        loop {
+            sleep(Duration::from_secs(60)).await;
+        }
+    }
+
+    async fn abort(&self, session: Arc<SessionTaskContext>, _ctx: Arc<TurnContext>) {
+        set_total_token_usage(&session.clone_session(), self.token_usage.clone()).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[test_log::test]
 async fn abort_regular_task_emits_turn_aborted_only() {
@@ -6032,6 +6124,1560 @@ async fn queued_response_items_for_next_turn_move_into_next_active_turn() {
     .await;
 
     assert_eq!(sess.get_pending_input().await, vec![queued_item]);
+}
+
+#[tokio::test]
+async fn abort_without_registered_task_requeues_startup_pending_input() {
+    let (sess, _tc, _rx) = make_session_and_context_with_rx().await;
+    let queued_item = ResponseInputItem::Message {
+        role: "user".to_string(),
+        content: vec![ContentItem::InputText {
+            text: "startup pending input".to_string(),
+        }],
+    };
+
+    {
+        let mut active = sess.active_turn.lock().await;
+        let turn = active.get_or_insert_with(ActiveTurn::default);
+        turn.turn_state
+            .lock()
+            .await
+            .push_pending_input(queued_item.clone());
+    }
+
+    sess.abort_all_tasks_without_restart(TurnAbortReason::Replaced)
+        .await;
+
+    assert!(!sess.has_active_turn().await);
+    assert_eq!(
+        sess.take_queued_response_items_for_next_turn().await,
+        vec![queued_item]
+    );
+}
+
+#[tokio::test]
+async fn interrupt_clears_only_queued_goal_continuations_for_next_turn() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: None,
+            token_budget: None,
+        },
+    )
+    .await?;
+    let queued_goal_continuation = ResponseInputItem::Message {
+        role: "developer".to_string(),
+        content: vec![ContentItem::InputText {
+            text: "Continue working toward the active thread goal.".to_string(),
+        }],
+    };
+    let queued_user_item = ResponseInputItem::Message {
+        role: "user".to_string(),
+        content: vec![ContentItem::InputText {
+            text: "queued user input".to_string(),
+        }],
+    };
+
+    sess.queue_response_items_for_next_turn(vec![
+        queued_goal_continuation,
+        queued_user_item.clone(),
+    ])
+    .await;
+    assert!(sess.has_queued_response_items_for_next_turn().await);
+
+    sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
+
+    assert!(sess.has_active_turn().await);
+    assert_eq!(vec![queued_user_item], sess.get_pending_input().await);
+
+    let goal = sess
+        .get_thread_goal()
+        .await?
+        .expect("goal should remain persisted after interrupt");
+    assert_eq!(
+        codex_protocol::protocol::ThreadGoalStatus::Paused,
+        goal.status
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupt_pauses_active_goal_and_prevents_continuation() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: None,
+            token_budget: None,
+        },
+    )
+    .await?;
+
+    sess.spawn_task(
+        Arc::clone(&tc),
+        Vec::new(),
+        NeverEndingTask {
+            kind: TaskKind::Regular,
+            listen_to_cancellation_token: false,
+        },
+    )
+    .await;
+
+    sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
+
+    let goal = sess
+        .get_thread_goal()
+        .await?
+        .expect("goal should remain persisted after interrupt");
+    assert_eq!(
+        codex_protocol::protocol::ThreadGoalStatus::Paused,
+        goal.status
+    );
+
+    sess.queue_goal_continuation_if_active().await;
+    assert!(!sess.has_queued_response_items_for_next_turn().await);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupt_accounts_active_goal_before_pausing() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: None,
+            token_budget: None,
+        },
+    )
+    .await?;
+
+    sess.spawn_task(
+        Arc::clone(&tc),
+        Vec::new(),
+        TokenUsageOnAbortTask {
+            token_usage: post_goal_token_usage(),
+        },
+    )
+    .await;
+    set_total_token_usage(&sess, pre_goal_token_usage()).await;
+
+    sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
+
+    let goal = sess
+        .get_thread_goal()
+        .await?
+        .expect("goal should remain persisted after interrupt");
+    assert_eq!(
+        codex_protocol::protocol::ThreadGoalStatus::Paused,
+        goal.status
+    );
+    assert_eq!(70, goal.tokens_used);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_continuation_refreshes_stale_cached_status() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: None,
+            token_budget: None,
+        },
+    )
+    .await?;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: None,
+            status: Some(codex_protocol::protocol::ThreadGoalStatus::Paused),
+            token_budget: None,
+        },
+    )
+    .await?;
+
+    let state_db = sess
+        .thread_goal_state_db
+        .lock()
+        .await
+        .clone()
+        .expect("goal state DB should be initialized");
+    state_db
+        .update_thread_goal(
+            sess.conversation_id,
+            codex_state::ThreadGoalUpdate {
+                status: Some(codex_state::ThreadGoalStatus::Active),
+                token_budget: None,
+            },
+        )
+        .await?;
+
+    sess.queue_goal_continuation_if_active().await;
+
+    assert!(
+        sess.has_queued_response_items_for_next_turn().await,
+        "goal continuation should use the freshly persisted active status"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupt_without_active_turn_pauses_active_goal() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    let queued_item = ResponseInputItem::Message {
+        role: "developer".to_string(),
+        content: vec![ContentItem::InputText {
+            text: "Continue working toward the active thread goal.".to_string(),
+        }],
+    };
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: None,
+            token_budget: None,
+        },
+    )
+    .await?;
+    sess.queue_response_items_for_next_turn(vec![queued_item])
+        .await;
+
+    sess.interrupt_task().await;
+
+    let goal = sess
+        .get_thread_goal()
+        .await?
+        .expect("goal should remain persisted after interrupt");
+    assert_eq!(
+        codex_protocol::protocol::ThreadGoalStatus::Paused,
+        goal.status
+    );
+    assert!(!sess.has_queued_response_items_for_next_turn().await);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_interrupt_clears_stale_continuation_when_goal_already_paused() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: None,
+            token_budget: None,
+        },
+    )
+    .await?;
+    sess.queue_goal_continuation_if_active().await;
+    assert!(
+        sess.has_queued_response_items_for_next_turn().await,
+        "active goal should queue a continuation"
+    );
+
+    let state_db = sess
+        .thread_goal_state_db
+        .lock()
+        .await
+        .clone()
+        .expect("goal state DB should be initialized");
+    state_db
+        .update_thread_goal(
+            sess.conversation_id,
+            codex_state::ThreadGoalUpdate {
+                status: Some(codex_state::ThreadGoalStatus::Paused),
+                token_budget: None,
+            },
+        )
+        .await?;
+
+    sess.interrupt_task().await;
+
+    assert!(
+        !sess.has_queued_response_items_for_next_turn().await,
+        "idle interrupt should clear stale continuations even when the pause no-ops"
+    );
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after idle interrupt");
+    assert_eq!(codex_state::ThreadGoalStatus::Paused, goal.status);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupt_without_active_turn_pauses_out_of_band_goal() -> anyhow::Result<()> {
+    let (sess, _tc, _rx) = make_goal_session_and_context_with_rx().await;
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    state_db
+        .replace_thread_goal(
+            sess.conversation_id,
+            "Keep improving the benchmark",
+            codex_state::ThreadGoalStatus::Active,
+            /*token_budget*/ None,
+        )
+        .await?;
+    assert!(!sess.thread_goal_may_exist.load(Ordering::SeqCst));
+
+    sess.interrupt_task().await;
+
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after interrupt");
+    assert_eq!(codex_state::ThreadGoalStatus::Paused, goal.status);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn active_goal_continuation_waits_for_trigger_turn_mailbox_prompt() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: None,
+            token_budget: None,
+        },
+    )
+    .await?;
+    sess.enqueue_mailbox_communication(InterAgentCommunication::new(
+        AgentPath::try_from("/root/worker").expect("worker path should parse"),
+        AgentPath::root(),
+        Vec::new(),
+        "queued child update".to_string(),
+        /*trigger_turn*/ true,
+    ));
+
+    sess.queue_goal_continuation_if_active().await;
+
+    assert!(
+        !sess.has_queued_response_items_for_next_turn().await,
+        "goal continuation should not be queued ahead of pending trigger-turn mailbox input"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn inactive_goal_does_not_start_stale_queued_continuation() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: None,
+            token_budget: None,
+        },
+    )
+    .await?;
+    sess.queue_goal_continuation_if_active().await;
+    assert!(
+        sess.has_queued_response_items_for_next_turn().await,
+        "active goal should queue a continuation"
+    );
+
+    let state_db = sess
+        .thread_goal_state_db
+        .lock()
+        .await
+        .clone()
+        .expect("goal state DB should be initialized");
+    state_db
+        .update_thread_goal(
+            sess.conversation_id,
+            codex_state::ThreadGoalUpdate {
+                status: Some(codex_state::ThreadGoalStatus::Paused),
+                token_budget: None,
+            },
+        )
+        .await?;
+
+    sess.maybe_start_turn_for_active_goal_continuation().await;
+
+    assert!(!sess.has_active_turn().await);
+    assert!(
+        !sess.has_queued_response_items_for_next_turn().await,
+        "inactive goals should clear stale continuation input"
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finished_active_goal_turn_starts_continuation() -> anyhow::Result<()> {
+    let (sess, tc, rx) = make_goal_session_and_context_with_rx().await;
+    let (_startup_prewarm_tx, startup_prewarm_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = startup_prewarm_rx.await;
+        Ok(test_model_client_session())
+    });
+    sess.set_session_startup_prewarm(
+        crate::session_startup_prewarm::SessionStartupPrewarmHandle::new(
+            handle,
+            std::time::Instant::now(),
+            crate::client::WEBSOCKET_CONNECT_TIMEOUT,
+        ),
+    )
+    .await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: None,
+            token_budget: None,
+        },
+    )
+    .await?;
+    while rx.try_recv().is_ok() {}
+
+    sess.spawn_task(
+        Arc::clone(&tc),
+        Vec::new(),
+        NeverEndingTask {
+            kind: TaskKind::Regular,
+            listen_to_cancellation_token: false,
+        },
+    )
+    .await;
+
+    sess.on_task_finished(Arc::clone(&tc), /*last_agent_message*/ None)
+        .await;
+
+    let mut saw_original_turn_complete = false;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let event = rx.recv().await.expect("event channel should stay open");
+            match event.msg {
+                EventMsg::TurnComplete(TurnCompleteEvent { turn_id, .. })
+                    if turn_id == tc.sub_id =>
+                {
+                    saw_original_turn_complete = true;
+                }
+                EventMsg::TurnStarted(TurnStartedEvent { turn_id, .. }) if turn_id != tc.sub_id => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("active goal continuation should start after the turn completes");
+    assert!(saw_original_turn_complete);
+
+    sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_goal_continuation_runs_to_completion_after_turn() -> anyhow::Result<()> {
+    let server = start_mock_server().await;
+    let mut builder = test_codex().with_config(|config| {
+        config
+            .features
+            .enable(Feature::Goals)
+            .expect("goal mode should be enableable in tests");
+    });
+    let test = builder.build(&server).await?;
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-1"),
+                ev_function_call(
+                    "call-create-goal",
+                    "create_goal",
+                    r#"{"objective":"write a cat poem"}"#,
+                ),
+                ev_completed("resp-1"),
+            ]),
+            sse(vec![
+                ev_assistant_message("msg-1", "Soft paws tap at dawn."),
+                ev_completed("resp-2"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-3"),
+                ev_function_call(
+                    "call-complete-goal",
+                    "update_goal",
+                    r#"{"status":"complete"}"#,
+                ),
+                ev_completed("resp-3"),
+            ]),
+            sse(vec![
+                ev_assistant_message("msg-2", "Goal complete."),
+                ev_completed("resp-4"),
+            ]),
+        ],
+    )
+    .await;
+
+    test.codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "write a cat poem".into(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+        })
+        .await?;
+
+    let mut first_turn_id = None;
+    let mut event_trace = Vec::new();
+    let continuation_turn_id_result =
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let event = test.codex.next_event().await?;
+                match event.msg {
+                    EventMsg::TurnStarted(TurnStartedEvent { turn_id, .. }) => {
+                        event_trace.push(format!("TurnStarted({turn_id})"));
+                        if first_turn_id.is_none() {
+                            first_turn_id = Some(turn_id);
+                        } else {
+                            return anyhow::Ok(turn_id);
+                        }
+                    }
+                    EventMsg::TurnComplete(TurnCompleteEvent { turn_id, .. }) => {
+                        event_trace.push(format!("TurnComplete({turn_id})"));
+                        if Some(&turn_id) != first_turn_id.as_ref() {
+                            return anyhow::Ok(turn_id);
+                        }
+                    }
+                    EventMsg::ThreadGoalUpdated(event) => {
+                        event_trace.push(format!("ThreadGoalUpdated({:?})", event.goal.status));
+                    }
+                    EventMsg::AgentMessageDelta(_) => {
+                        event_trace.push("AgentMessageDelta".to_string());
+                    }
+                    other => {
+                        event_trace.push(format!("{:?}", std::mem::discriminant(&other)));
+                    }
+                }
+            }
+        })
+        .await;
+    let continuation_turn_id = match continuation_turn_id_result {
+        Ok(result) => result?,
+        Err(_) => {
+            let requests = responses.requests();
+            let create_goal_output = requests
+                .get(1)
+                .map(|request| request.function_call_output("call-create-goal"));
+            panic!(
+                "timed out waiting for continuation turn start; events={event_trace:#?}; captured {} response requests; create_goal_output={create_goal_output:#?}",
+                requests.len(),
+            );
+        }
+    };
+
+    let continuation_completed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let event = test.codex.next_event().await?;
+            if let EventMsg::TurnComplete(TurnCompleteEvent { turn_id, .. }) = event.msg
+                && turn_id == continuation_turn_id
+            {
+                return anyhow::Ok(());
+            }
+        }
+    })
+    .await;
+    if continuation_completed.is_err() {
+        let requests = responses.requests();
+        panic!(
+            "timed out waiting for continuation turn completion; captured {} response requests: {:#?}",
+            requests.len(),
+            requests
+                .iter()
+                .map(core_test_support::responses::ResponsesRequest::body_json)
+                .collect::<Vec<_>>()
+        );
+    }
+    continuation_completed??;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_accounting_charges_out_of_band_goal() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    state_db
+        .replace_thread_goal(
+            sess.conversation_id,
+            "Keep improving the benchmark",
+            codex_state::ThreadGoalStatus::Active,
+            /*token_budget*/ Some(1_000),
+        )
+        .await?;
+    assert!(!sess.thread_goal_may_exist.load(Ordering::SeqCst));
+    sess.mark_thread_goal_turn_started(tc.as_ref(), TokenUsage::default())
+        .await;
+    {
+        let mut state = sess.state.lock().await;
+        state.set_token_info(Some(TokenUsageInfo {
+            total_token_usage: TokenUsage {
+                input_tokens: 30,
+                cached_input_tokens: 10,
+                output_tokens: 20,
+                reasoning_output_tokens: 5,
+                total_tokens: 55,
+            },
+            last_token_usage: TokenUsage::default(),
+            model_context_window: None,
+        }));
+    }
+
+    sess.account_thread_goal_progress(tc.as_ref(), crate::goals::GoalAccountingBoundary::Tool)
+        .await?;
+
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after accounting");
+    assert_eq!(40, goal.tokens_used);
+    assert_eq!(codex_state::ThreadGoalStatus::Active, goal.status);
+
+    Ok(())
+}
+
+async fn set_total_token_usage(sess: &Session, total_token_usage: TokenUsage) {
+    let mut state = sess.state.lock().await;
+    state.set_token_info(Some(TokenUsageInfo {
+        total_token_usage,
+        last_token_usage: TokenUsage::default(),
+        model_context_window: None,
+    }));
+}
+
+fn pre_goal_token_usage() -> TokenUsage {
+    TokenUsage {
+        input_tokens: 30,
+        cached_input_tokens: 10,
+        output_tokens: 20,
+        reasoning_output_tokens: 5,
+        total_tokens: 55,
+    }
+}
+
+fn post_goal_token_usage() -> TokenUsage {
+    TokenUsage {
+        input_tokens: 50,
+        cached_input_tokens: 10,
+        output_tokens: 30,
+        reasoning_output_tokens: 5,
+        total_tokens: 75,
+    }
+}
+
+#[tokio::test]
+async fn goal_accounting_resets_baseline_for_out_of_band_replacement() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    state_db
+        .replace_thread_goal(
+            sess.conversation_id,
+            "old goal",
+            codex_state::ThreadGoalStatus::Active,
+            /*token_budget*/ Some(1_000),
+        )
+        .await?;
+    sess.mark_thread_goal_turn_started(tc.as_ref(), TokenUsage::default())
+        .await;
+    set_total_token_usage(&sess, pre_goal_token_usage()).await;
+
+    state_db
+        .replace_thread_goal(
+            sess.conversation_id,
+            "new goal",
+            codex_state::ThreadGoalStatus::Active,
+            /*token_budget*/ Some(1_000),
+        )
+        .await?;
+
+    sess.account_thread_goal_progress(tc.as_ref(), crate::goals::GoalAccountingBoundary::Tool)
+        .await?;
+
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after accounting");
+    assert_eq!("new goal", goal.objective);
+    assert_eq!(0, goal.tokens_used);
+
+    set_total_token_usage(&sess, post_goal_token_usage()).await;
+    sess.account_thread_goal_progress(tc.as_ref(), crate::goals::GoalAccountingBoundary::Tool)
+        .await?;
+
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after accounting");
+    assert_eq!(30, goal.tokens_used);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_thread_goal_same_objective_preserves_usage_accounting() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: None,
+            token_budget: Some(Some(1_000)),
+        },
+    )
+    .await?;
+
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    state_db
+        .account_thread_goal_usage(
+            sess.conversation_id,
+            /*time_delta_seconds*/ 123,
+            /*token_delta*/ 456,
+            codex_state::ThreadGoalAccountingMode::ActiveOnly,
+            /*expected_created_at_ms*/ None,
+        )
+        .await?;
+    let original_goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should exist before idempotent update");
+
+    let updated_goal = sess
+        .set_thread_goal(
+            tc.as_ref(),
+            SetGoalRequest {
+                objective: Some("Keep improving the benchmark".to_string()),
+                status: Some(codex_protocol::protocol::ThreadGoalStatus::Active),
+                token_budget: None,
+            },
+        )
+        .await?;
+
+    assert_eq!(
+        original_goal.time_used_seconds,
+        updated_goal.time_used_seconds
+    );
+    assert_eq!(original_goal.tokens_used, updated_goal.tokens_used);
+    assert_eq!(
+        original_goal.created_at.timestamp(),
+        updated_goal.created_at
+    );
+    assert_eq!(
+        codex_protocol::protocol::ThreadGoalStatus::Active,
+        updated_goal.status
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_accounting_resets_baseline_when_goal_resumes_mid_turn() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: Some(codex_protocol::protocol::ThreadGoalStatus::Paused),
+            token_budget: Some(Some(1_000)),
+        },
+    )
+    .await?;
+    sess.mark_thread_goal_turn_started(tc.as_ref(), TokenUsage::default())
+        .await;
+    set_total_token_usage(&sess, pre_goal_token_usage()).await;
+
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: None,
+            status: Some(codex_protocol::protocol::ThreadGoalStatus::Active),
+            token_budget: None,
+        },
+    )
+    .await?;
+    sess.account_thread_goal_progress(tc.as_ref(), crate::goals::GoalAccountingBoundary::Tool)
+        .await?;
+
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after accounting");
+    assert_eq!(0, goal.tokens_used);
+
+    set_total_token_usage(&sess, post_goal_token_usage()).await;
+    sess.account_thread_goal_progress(tc.as_ref(), crate::goals::GoalAccountingBoundary::Tool)
+        .await?;
+
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after accounting");
+    assert_eq!(30, goal.tokens_used);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_accounting_charges_goal_activated_and_paused_mid_turn() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: Some(codex_protocol::protocol::ThreadGoalStatus::Paused),
+            token_budget: Some(Some(1_000)),
+        },
+    )
+    .await?;
+    sess.mark_thread_goal_turn_started(tc.as_ref(), TokenUsage::default())
+        .await;
+    set_total_token_usage(&sess, pre_goal_token_usage()).await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: None,
+            status: Some(codex_protocol::protocol::ThreadGoalStatus::Active),
+            token_budget: None,
+        },
+    )
+    .await?;
+    set_total_token_usage(&sess, post_goal_token_usage()).await;
+
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    state_db
+        .update_thread_goal(
+            sess.conversation_id,
+            codex_state::ThreadGoalUpdate {
+                status: Some(codex_state::ThreadGoalStatus::Paused),
+                token_budget: None,
+            },
+        )
+        .await?;
+
+    sess.account_thread_goal_progress(tc.as_ref(), crate::goals::GoalAccountingBoundary::Turn)
+        .await?;
+
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after accounting");
+    assert_eq!(codex_state::ThreadGoalStatus::Paused, goal.status);
+    assert_eq!(30, goal.tokens_used);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_interrupt_accounts_goal_wall_clock_before_pausing() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: Some(codex_protocol::protocol::ThreadGoalStatus::Active),
+            token_budget: None,
+        },
+    )
+    .await?;
+    sleep(Duration::from_millis(1100)).await;
+
+    sess.interrupt_task().await;
+
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after idle interrupt");
+    assert_eq!(codex_state::ThreadGoalStatus::Paused, goal.status);
+    assert!(
+        goal.time_used_seconds >= 1,
+        "expected idle interrupt to account wall-clock goal usage before pausing, got {}",
+        goal.time_used_seconds
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_plan_mode_external_mutation_does_not_account_goal_wall_clock() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: Some(codex_protocol::protocol::ThreadGoalStatus::Active),
+            token_budget: None,
+        },
+    )
+    .await?;
+    {
+        let mut state = sess.state.lock().await;
+        state.session_configuration.collaboration_mode.mode = ModeKind::Plan;
+    }
+    sleep(Duration::from_millis(1100)).await;
+
+    sess.account_thread_goal_progress_before_external_mutation()
+        .await?;
+
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted");
+    assert_eq!(codex_state::ThreadGoalStatus::Active, goal.status);
+    assert_eq!(0, goal.time_used_seconds);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_mode_resume_does_not_activate_paused_goal() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: Some(codex_protocol::protocol::ThreadGoalStatus::Paused),
+            token_budget: None,
+        },
+    )
+    .await?;
+    {
+        let mut state = sess.state.lock().await;
+        state.session_configuration.collaboration_mode.mode = ModeKind::Plan;
+    }
+
+    let activated = sess.activate_paused_thread_goal_after_resume().await?;
+    assert!(!activated);
+
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted");
+    assert_eq!(codex_state::ThreadGoalStatus::Paused, goal.status);
+    assert_eq!(0, goal.time_used_seconds);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_accounting_charges_out_of_band_completed_goal_at_turn_boundary() -> anyhow::Result<()>
+{
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    state_db
+        .replace_thread_goal(
+            sess.conversation_id,
+            "Keep improving the benchmark",
+            codex_state::ThreadGoalStatus::Active,
+            /*token_budget*/ Some(1_000),
+        )
+        .await?;
+    sess.mark_thread_goal_turn_started(tc.as_ref(), TokenUsage::default())
+        .await;
+    {
+        let mut state = sess.state.lock().await;
+        state.set_token_info(Some(TokenUsageInfo {
+            total_token_usage: TokenUsage {
+                input_tokens: 30,
+                cached_input_tokens: 10,
+                output_tokens: 20,
+                reasoning_output_tokens: 5,
+                total_tokens: 55,
+            },
+            last_token_usage: TokenUsage::default(),
+            model_context_window: None,
+        }));
+    }
+    state_db
+        .update_thread_goal(
+            sess.conversation_id,
+            codex_state::ThreadGoalUpdate {
+                status: Some(codex_state::ThreadGoalStatus::Complete),
+                token_budget: None,
+            },
+        )
+        .await?;
+
+    sess.account_thread_goal_progress(tc.as_ref(), crate::goals::GoalAccountingBoundary::Turn)
+        .await?;
+
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after accounting");
+    assert_eq!(40, goal.tokens_used);
+    assert_eq!(codex_state::ThreadGoalStatus::Complete, goal.status);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_accounting_charges_out_of_band_paused_goal_at_turn_boundary() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    state_db
+        .replace_thread_goal(
+            sess.conversation_id,
+            "Keep improving the benchmark",
+            codex_state::ThreadGoalStatus::Active,
+            /*token_budget*/ Some(1_000),
+        )
+        .await?;
+    sess.mark_thread_goal_turn_started(tc.as_ref(), TokenUsage::default())
+        .await;
+    {
+        let mut state = sess.state.lock().await;
+        state.set_token_info(Some(TokenUsageInfo {
+            total_token_usage: TokenUsage {
+                input_tokens: 30,
+                cached_input_tokens: 10,
+                output_tokens: 20,
+                reasoning_output_tokens: 5,
+                total_tokens: 55,
+            },
+            last_token_usage: TokenUsage::default(),
+            model_context_window: None,
+        }));
+    }
+    state_db
+        .update_thread_goal(
+            sess.conversation_id,
+            codex_state::ThreadGoalUpdate {
+                status: Some(codex_state::ThreadGoalStatus::Paused),
+                token_budget: None,
+            },
+        )
+        .await?;
+
+    sess.account_thread_goal_progress(tc.as_ref(), crate::goals::GoalAccountingBoundary::Turn)
+        .await?;
+
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after accounting");
+    assert_eq!(40, goal.tokens_used);
+    assert_eq!(codex_state::ThreadGoalStatus::Paused, goal.status);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_accounting_resets_out_of_band_activation_at_turn_boundary() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.mark_thread_goal_turn_started(tc.as_ref(), TokenUsage::default())
+        .await;
+    set_total_token_usage(&sess, pre_goal_token_usage()).await;
+
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    state_db
+        .replace_thread_goal(
+            sess.conversation_id,
+            "Keep improving the benchmark",
+            codex_state::ThreadGoalStatus::Active,
+            /*token_budget*/ Some(1_000),
+        )
+        .await?;
+    set_total_token_usage(&sess, post_goal_token_usage()).await;
+
+    sess.account_thread_goal_progress(tc.as_ref(), crate::goals::GoalAccountingBoundary::Turn)
+        .await?;
+
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after accounting");
+    assert_eq!(codex_state::ThreadGoalStatus::Active, goal.status);
+    assert_eq!(0, goal.tokens_used);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_goal_accounting_charges_delta_once() -> anyhow::Result<()> {
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    state_db
+        .replace_thread_goal(
+            sess.conversation_id,
+            "Keep improving the benchmark",
+            codex_state::ThreadGoalStatus::Active,
+            /*token_budget*/ Some(1_000),
+        )
+        .await?;
+    sess.mark_thread_goal_turn_started(tc.as_ref(), TokenUsage::default())
+        .await;
+    {
+        let mut state = sess.state.lock().await;
+        state.set_token_info(Some(TokenUsageInfo {
+            total_token_usage: TokenUsage {
+                input_tokens: 30,
+                cached_input_tokens: 10,
+                output_tokens: 20,
+                reasoning_output_tokens: 5,
+                total_tokens: 55,
+            },
+            last_token_usage: TokenUsage::default(),
+            model_context_window: None,
+        }));
+    }
+
+    let first =
+        sess.account_thread_goal_progress(tc.as_ref(), crate::goals::GoalAccountingBoundary::Tool);
+    let second =
+        sess.account_thread_goal_progress(tc.as_ref(), crate::goals::GoalAccountingBoundary::Tool);
+    let (first, second) = tokio::join!(first, second);
+    first?;
+    second?;
+
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after accounting");
+    assert_eq!(40, goal.tokens_used);
+    assert_eq!(codex_state::ThreadGoalStatus::Active, goal.status);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_delta_stopped_goal_clears_accounting_before_later_turn_tokens() -> anyhow::Result<()>
+{
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: None,
+            token_budget: Some(Some(1_000)),
+        },
+    )
+    .await?;
+    sess.mark_thread_goal_turn_started(tc.as_ref(), TokenUsage::default())
+        .await;
+
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: None,
+            status: Some(codex_protocol::protocol::ThreadGoalStatus::Paused),
+            token_budget: None,
+        },
+    )
+    .await?;
+    sess.account_thread_goal_progress(tc.as_ref(), crate::goals::GoalAccountingBoundary::Tool)
+        .await?;
+    set_total_token_usage(&sess, post_goal_token_usage()).await;
+    sess.account_thread_goal_progress(tc.as_ref(), crate::goals::GoalAccountingBoundary::Turn)
+        .await?;
+
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after accounting");
+    assert_eq!(codex_state::ThreadGoalStatus::Paused, goal.status);
+    assert_eq!(0, goal.tokens_used);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn budget_limited_accounting_steers_active_turn_without_aborting() -> anyhow::Result<()> {
+    let (sess, tc, rx) = make_goal_session_and_context_with_rx().await;
+    sess.set_thread_goal(
+        tc.as_ref(),
+        SetGoalRequest {
+            objective: Some("Keep improving the benchmark".to_string()),
+            status: None,
+            token_budget: Some(Some(10)),
+        },
+    )
+    .await?;
+    sess.mark_thread_goal_turn_started(tc.as_ref(), TokenUsage::default())
+        .await;
+    sess.spawn_task(
+        Arc::clone(&tc),
+        Vec::new(),
+        NeverEndingTask {
+            kind: TaskKind::Regular,
+            listen_to_cancellation_token: false,
+        },
+    )
+    .await;
+    while rx.try_recv().is_ok() {}
+
+    set_total_token_usage(
+        &sess,
+        TokenUsage {
+            input_tokens: 20,
+            cached_input_tokens: 0,
+            output_tokens: 5,
+            reasoning_output_tokens: 0,
+            total_tokens: 25,
+        },
+    )
+    .await;
+
+    sess.account_thread_goal_progress(tc.as_ref(), crate::goals::GoalAccountingBoundary::Tool)
+        .await?;
+
+    let pending_input = sess.get_pending_input().await;
+    let [ResponseInputItem::Message { role, content }] = pending_input.as_slice() else {
+        panic!("expected one budget-limit steering message, got {pending_input:#?}");
+    };
+    assert_eq!("developer", role);
+    let [ContentItem::InputText { text }] = content.as_slice() else {
+        panic!("expected one text span in budget-limit steering message, got {content:#?}");
+    };
+    assert!(text.contains("budget_limited"));
+    assert!(text.to_lowercase().contains("wrap up this turn soon"));
+    assert!(sess.has_active_turn().await);
+    while let Ok(event) = rx.try_recv() {
+        assert!(
+            !matches!(event.msg, EventMsg::TurnAborted(_)),
+            "budget limit should steer the active turn instead of aborting it"
+        );
+    }
+
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    let goal = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should remain persisted after accounting");
+    assert_eq!(codex_state::ThreadGoalStatus::BudgetLimited, goal.status);
+    assert_eq!(25, goal.tokens_used);
+
+    sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_goal_accounts_current_turn_uncached_tokens_before_tool_response()
+-> anyhow::Result<()> {
+    let server = start_mock_server().await;
+    let mut builder = test_codex().with_config(|config| {
+        config
+            .features
+            .enable(Feature::Goals)
+            .expect("goal mode should be enableable in tests");
+    });
+    let test = builder.build(&server).await?;
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-1"),
+                ev_function_call(
+                    "call-create-goal",
+                    "create_goal",
+                    r#"{"objective":"write a report","token_budget":500}"#,
+                ),
+                ev_completed("resp-1"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-2"),
+                ev_function_call(
+                    "call-complete-goal",
+                    "update_goal",
+                    r#"{"status":"complete"}"#,
+                ),
+                ev_completed_with_usage(
+                    "resp-2", /*input_tokens*/ 900, /*cached_input_tokens*/ 400,
+                    /*output_tokens*/ 80, /*reasoning_output_tokens*/ 20,
+                    /*total_tokens*/ 1_000,
+                ),
+            ]),
+            sse(vec![
+                ev_assistant_message("msg-1", "Goal complete."),
+                ev_completed("resp-3"),
+            ]),
+        ],
+    )
+    .await;
+
+    test.codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "write a report".into(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+        })
+        .await?;
+
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let event = test.codex.next_event().await?;
+            if matches!(event.msg, EventMsg::TurnComplete(_)) {
+                return anyhow::Ok(());
+            }
+        }
+    })
+    .await??;
+
+    let complete_output = responses
+        .function_call_output_text("call-complete-goal")
+        .expect("complete tool output should be sent to the model");
+    let complete_output: serde_json::Value = serde_json::from_str(&complete_output)?;
+    assert_eq!(complete_output["goal"]["tokensUsed"], 580);
+    assert_eq!(complete_output["goal"]["status"], "complete");
+    assert_eq!(complete_output["remainingTokens"], 0);
+    assert_eq!(
+        complete_output["completionBudgetReport"],
+        "Goal achieved. Report final budget usage to the user: tokens used: 580 of 500."
+    );
+
+    let state_db = codex_state::StateRuntime::init(
+        test.config.sqlite_home.clone(),
+        test.config.model_provider_id.clone(),
+    )
+    .await?;
+    let persisted_goal = state_db
+        .get_thread_goal(test.session_configured.session_id)
+        .await?
+        .expect("goal should be persisted");
+    assert_eq!(
+        codex_state::ThreadGoalStatus::Complete,
+        persisted_goal.status
+    );
+    assert_eq!(580, persisted_goal.tokens_used);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_pause_goal_accounts_current_turn_without_pausing_goal() -> anyhow::Result<()> {
+    let server = start_mock_server().await;
+    let mut builder = test_codex().with_config(|config| {
+        config
+            .features
+            .enable(Feature::Goals)
+            .expect("goal mode should be enableable in tests");
+    });
+    let test = builder.build(&server).await?;
+    let _responses = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-1"),
+                ev_function_call(
+                    "call-create-goal",
+                    "create_goal",
+                    r#"{"objective":"write a report","token_budget":1000}"#,
+                ),
+                ev_completed("resp-1"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-2"),
+                ev_function_call("call-pause-goal", "update_goal", r#"{"status":"paused"}"#),
+                ev_completed_with_usage(
+                    "resp-2", /*input_tokens*/ 900, /*cached_input_tokens*/ 400,
+                    /*output_tokens*/ 80, /*reasoning_output_tokens*/ 20,
+                    /*total_tokens*/ 1_000,
+                ),
+            ]),
+            sse(vec![
+                ev_assistant_message("msg-1", "Goal remains active."),
+                ev_completed("resp-3"),
+            ]),
+        ],
+    )
+    .await;
+
+    test.codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "write a report".into(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+        })
+        .await?;
+
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let event = test.codex.next_event().await?;
+            if matches!(event.msg, EventMsg::TurnComplete(_)) {
+                return anyhow::Ok(());
+            }
+        }
+    })
+    .await??;
+
+    let state_db = codex_state::StateRuntime::init(
+        test.config.sqlite_home.clone(),
+        test.config.model_provider_id.clone(),
+    )
+    .await?;
+    let persisted_goal = state_db
+        .get_thread_goal(test.session_configured.session_id)
+        .await?
+        .expect("goal should be persisted");
+    assert_eq!(codex_state::ThreadGoalStatus::Active, persisted_goal.status);
+    assert_eq!(580, persisted_goal.tokens_used);
+
+    Ok(())
+}
+
+fn ev_completed_with_usage(
+    id: &str,
+    input_tokens: i64,
+    cached_input_tokens: i64,
+    output_tokens: i64,
+    reasoning_output_tokens: i64,
+    total_tokens: i64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "response.completed",
+        "response": {
+            "id": id,
+            "usage": {
+                "input_tokens": input_tokens,
+                "input_tokens_details": {
+                    "cached_tokens": cached_input_tokens,
+                },
+                "output_tokens": output_tokens,
+                "output_tokens_details": {
+                    "reasoning_tokens": reasoning_output_tokens,
+                },
+                "total_tokens": total_tokens,
+            },
+        },
+    })
+}
+
+#[tokio::test]
+async fn set_thread_goal_initializes_state_db_when_session_handle_is_missing() -> anyhow::Result<()>
+{
+    let (sess, tc, _rx) = make_goal_session_and_context_with_rx().await;
+    assert!(
+        sess.state_db().is_none(),
+        "test fixture should exercise lazy goal DB initialization"
+    );
+
+    let goal = sess
+        .set_thread_goal(
+            tc.as_ref(),
+            SetGoalRequest {
+                objective: Some("Keep improving the benchmark".to_string()),
+                status: None,
+                token_budget: None,
+            },
+        )
+        .await?;
+
+    assert_eq!(goal.objective, "Keep improving the benchmark");
+    let config = sess.get_config().await;
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite_home.clone(),
+        config.model_provider_id.clone(),
+    )
+    .await?;
+    let persisted = state_db
+        .get_thread_goal(sess.conversation_id)
+        .await?
+        .expect("goal should persist through lazily initialized state db");
+    assert_eq!(persisted.objective, "Keep improving the benchmark");
+
+    Ok(())
 }
 
 #[tokio::test]

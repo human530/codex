@@ -6,6 +6,7 @@
 
 use crate::function_tool::FunctionCallError;
 use crate::goals::CreateGoalRequest;
+use crate::goals::GoalAccountingBoundary;
 use crate::goals::SetGoalRequest;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
@@ -23,6 +24,7 @@ use codex_tools::UPDATE_GOAL_TOOL_NAME;
 use serde::Deserialize;
 use serde::Serialize;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 pub struct GoalHandler;
 
@@ -92,12 +94,8 @@ impl ToolHandler for GoalHandler {
 
         match tool_name.name.as_str() {
             GET_GOAL_TOOL_NAME => handle_get_goal(session.as_ref()).await,
-            CREATE_GOAL_TOOL_NAME => {
-                handle_create_goal(session.as_ref(), turn.as_ref(), &arguments).await
-            }
-            UPDATE_GOAL_TOOL_NAME => {
-                handle_update_goal(session.as_ref(), turn.as_ref(), &arguments).await
-            }
+            CREATE_GOAL_TOOL_NAME => handle_create_goal(&session, turn.as_ref(), &arguments).await,
+            UPDATE_GOAL_TOOL_NAME => handle_update_goal(&session, turn.as_ref(), &arguments).await,
             other => Err(FunctionCallError::Fatal(format!(
                 "goal handler received unsupported tool: {other}"
             ))),
@@ -114,7 +112,7 @@ async fn handle_get_goal(session: &Session) -> Result<FunctionToolOutput, Functi
 }
 
 async fn handle_create_goal(
-    session: &Session,
+    session: &Arc<Session>,
     turn_context: &TurnContext,
     arguments: &str,
 ) -> Result<FunctionToolOutput, FunctionCallError> {
@@ -145,7 +143,7 @@ async fn handle_create_goal(
 }
 
 async fn handle_update_goal(
-    session: &Session,
+    session: &Arc<Session>,
     turn_context: &TurnContext,
     arguments: &str,
 ) -> Result<FunctionToolOutput, FunctionCallError> {
@@ -156,7 +154,7 @@ async fn handle_update_goal(
                 .to_string(),
         ));
     }
-    let goal = session
+    session
         .set_thread_goal(
             turn_context,
             SetGoalRequest {
@@ -167,7 +165,18 @@ async fn handle_update_goal(
         )
         .await
         .map_err(|err| FunctionCallError::RespondToModel(format_goal_error(err)))?;
-    goal_response(Some(goal))
+    session
+        .account_thread_goal_progress(turn_context, GoalAccountingBoundary::Tool)
+        .await
+        .map_err(|err| FunctionCallError::RespondToModel(format_goal_error(err)))?;
+    let goal = session
+        .get_thread_goal()
+        .await
+        .map_err(|err| FunctionCallError::RespondToModel(format_goal_error(err)))?;
+    session
+        .clear_queued_goal_continuations_for_next_turn()
+        .await;
+    goal_response(goal)
 }
 
 fn format_goal_error(err: anyhow::Error) -> String {

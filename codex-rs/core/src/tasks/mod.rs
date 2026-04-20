@@ -13,7 +13,6 @@ use futures::future::BoxFuture;
 use tokio::select;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 use tracing::info_span;
 use tracing::trace;
@@ -21,6 +20,7 @@ use tracing::warn;
 
 use crate::contextual_user_message::TURN_ABORTED_CLOSE_TAG;
 use crate::contextual_user_message::TURN_ABORTED_OPEN_TAG;
+use crate::goals::GoalAccountingBoundary;
 use crate::hook_runtime::PendingInputHookDisposition;
 use crate::hook_runtime::inspect_pending_input;
 use crate::hook_runtime::record_additional_contexts;
@@ -29,6 +29,7 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::state::ActiveTurn;
 use crate::state::RunningTask;
+use crate::state::RunningTaskHandle;
 use crate::state::TaskKind;
 use codex_analytics::TurnTokenUsageFact;
 use codex_login::AuthManager;
@@ -237,6 +238,8 @@ impl Session {
         self.start_task(turn_context, input, task).await;
     }
 
+    /// Starts a task in the current turn, moving queued next-turn and mailbox input into the
+    /// turn state before spawning the task body.
     async fn start_task<T: SessionTask>(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
@@ -246,24 +249,29 @@ impl Session {
         let task: Arc<dyn AnySessionTask> = Arc::new(task);
         let task_kind = task.kind();
         let span_name = task.span_name();
-        let started_at = Instant::now();
-        turn_context
-            .turn_timing_state
-            .mark_turn_started(started_at)
-            .await;
-        let token_usage_at_turn_start = self.total_token_usage().await.unwrap_or_default();
-
-        let cancellation_token = CancellationToken::new();
-        let done = Arc::new(Notify::new());
-
-        let queued_response_items = self.take_queued_response_items_for_next_turn().await;
-        let mailbox_items = self.get_pending_input().await;
         let turn_state = {
             let mut active = self.active_turn.lock().await;
             let turn = active.get_or_insert_with(ActiveTurn::default);
             debug_assert!(turn.tasks.is_empty());
             Arc::clone(&turn.turn_state)
         };
+        let started_at = Instant::now();
+        turn_context
+            .turn_timing_state
+            .mark_turn_started(started_at)
+            .await;
+        let token_usage_at_turn_start = self.total_token_usage().await.unwrap_or_default();
+        self.mark_thread_goal_turn_started(
+            turn_context.as_ref(),
+            token_usage_at_turn_start.clone(),
+        )
+        .await;
+
+        let cancellation_token = CancellationToken::new();
+        let done = Arc::new(Notify::new());
+
+        let queued_response_items = self.take_queued_response_items_for_next_turn().await;
+        let mailbox_items = self.get_pending_input().await;
         {
             let mut turn_state = turn_state.lock().await;
             turn_state.token_usage_at_turn_start = token_usage_at_turn_start;
@@ -331,7 +339,7 @@ impl Session {
             .ok();
         let running_task = RunningTask {
             done,
-            handle: Arc::new(AbortOnDropHandle::new(handle)),
+            handle: Arc::new(RunningTaskHandle::new(handle.abort_handle())),
             kind: task_kind,
             task,
             cancellation_token,
@@ -351,6 +359,22 @@ impl Session {
     pub(crate) async fn maybe_start_turn_for_pending_work(self: &Arc<Self>) {
         self.maybe_start_turn_for_pending_work_with_sub_id(uuid::Uuid::new_v4().to_string())
             .await;
+    }
+
+    /// Starts queued user/mailbox work first; if that leaves the session idle, queues an active
+    /// goal continuation through the same pending-work path and tries again.
+    pub(crate) async fn maybe_start_turn_for_pending_work_or_goal_continuation(self: &Arc<Self>) {
+        self.clear_stale_goal_continuations_for_next_turn().await;
+        self.maybe_start_turn_for_pending_work().await;
+        self.queue_goal_continuation_if_active().await;
+        self.maybe_start_turn_for_pending_work().await;
+    }
+
+    /// Queues an active goal continuation and starts a regular turn for it if the session is idle.
+    pub(crate) async fn maybe_start_turn_for_active_goal_continuation(self: &Arc<Self>) {
+        self.clear_stale_goal_continuations_for_next_turn().await;
+        self.queue_goal_continuation_if_active().await;
+        self.maybe_start_turn_for_pending_work().await;
     }
 
     /// Starts a regular turn with the provided sub-id when pending work should wake an idle
@@ -384,16 +408,85 @@ impl Session {
     }
 
     pub async fn abort_all_tasks(self: &Arc<Self>, reason: TurnAbortReason) {
-        if let Some(mut active_turn) = self.take_active_turn().await {
-            for task in active_turn.drain_tasks() {
+        self.abort_all_tasks_without_restart(reason.clone()).await;
+        if reason == TurnAbortReason::Interrupted {
+            self.clear_queued_goal_continuations_for_next_turn().await;
+            self.maybe_start_turn_for_pending_work().await;
+        }
+    }
+
+    pub(crate) async fn abort_all_tasks_without_restart(self: &Arc<Self>, reason: TurnAbortReason) {
+        let active_tasks: Vec<_> = {
+            let active = self.active_turn.lock().await;
+            active
+                .as_ref()
+                .map(|active_turn| {
+                    active_turn
+                        .tasks
+                        .values()
+                        .map(|task| {
+                            (
+                                Arc::clone(&task.turn_context),
+                                task.cancellation_token.clone(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        for (_, cancellation_token) in &active_tasks {
+            cancellation_token.cancel();
+        }
+
+        self.abort_all_tasks_without_goal_accounting(reason.clone())
+            .await;
+
+        for (turn_context, _) in active_tasks {
+            if let Err(err) = self
+                .account_thread_goal_progress(turn_context.as_ref(), GoalAccountingBoundary::Turn)
+                .await
+            {
+                warn!("failed to account thread goal progress after abort: {err}");
+            }
+        }
+
+        if reason == TurnAbortReason::Interrupted
+            && let Err(err) = self.pause_active_thread_goal_for_interrupt().await
+        {
+            warn!("failed to pause active thread goal after interrupt: {err}");
+        }
+    }
+
+    /// Performs abort cleanup without recording goal usage for the drained tasks.
+    async fn abort_all_tasks_without_goal_accounting(self: &Arc<Self>, reason: TurnAbortReason) {
+        let active_turn = {
+            let mut active = self.active_turn.lock().await;
+            active.as_mut().map(|active_turn| {
+                (
+                    active_turn.drain_tasks(),
+                    Arc::clone(&active_turn.turn_state),
+                )
+            })
+        };
+
+        if let Some((tasks, turn_state)) = active_turn {
+            let startup_pending_input = if tasks.is_empty() {
+                turn_state.lock().await.take_pending_input()
+            } else {
+                Vec::new()
+            };
+            self.queue_response_items_for_next_turn(startup_pending_input)
+                .await;
+
+            for task in tasks {
                 self.handle_task_abort(task, reason.clone()).await;
             }
             // Let interrupted tasks observe cancellation before dropping pending approvals, or an
             // in-flight approval wait can surface as a model-visible rejection before TurnAborted.
-            active_turn.clear_pending().await;
-        }
-        if reason == TurnAbortReason::Interrupted {
-            self.maybe_start_turn_for_pending_work().await;
+            let mut active = self.active_turn.lock().await;
+            turn_state.lock().await.clear_pending();
+            *active = None;
         }
     }
 
@@ -407,7 +500,6 @@ impl Session {
             .cancel_git_enrichment_task();
 
         let mut pending_input = Vec::<ResponseInputItem>::new();
-        let mut should_clear_active_turn = false;
         let mut token_usage_at_turn_start = None;
         let mut turn_tool_calls = 0_u64;
         let turn_state = {
@@ -415,11 +507,7 @@ impl Session {
             if let Some(at) = active.as_mut()
                 && at.remove_task(&turn_context.sub_id)
             {
-                should_clear_active_turn = true;
                 let turn_state = Arc::clone(&at.turn_state);
-                if should_clear_active_turn {
-                    *active = None;
-                }
                 Some(turn_state)
             } else {
                 None
@@ -543,19 +631,24 @@ impl Session {
         });
         self.send_event(turn_context.as_ref(), event).await;
 
-        if should_clear_active_turn {
-            let session = Arc::clone(self);
-            let _scheduler = tokio::task::spawn_blocking(move || {
-                tokio::runtime::Handle::current().block_on(async move {
-                    session.maybe_start_turn_for_pending_work().await;
-                });
-            });
+        if let Err(err) = self
+            .account_thread_goal_progress(turn_context.as_ref(), GoalAccountingBoundary::Turn)
+            .await
+        {
+            warn!("failed to account thread goal progress at turn end: {err}");
         }
-    }
-
-    async fn take_active_turn(&self) -> Option<ActiveTurn> {
-        let mut active = self.active_turn.lock().await;
-        active.take()
+        {
+            let mut active = self.active_turn.lock().await;
+            if let Some(active_turn) = active.as_ref()
+                && active_turn.tasks.is_empty()
+            {
+                *active = None;
+            }
+        }
+        let session = Arc::clone(self);
+        tokio::spawn(async move {
+            idle_pending_work_scheduler(session).await;
+        });
     }
 
     pub(crate) async fn close_unified_exec_processes(&self) {
@@ -575,9 +668,6 @@ impl Session {
 
     async fn handle_task_abort(self: &Arc<Self>, task: RunningTask, reason: TurnAbortReason) {
         let sub_id = task.turn_context.sub_id.clone();
-        if task.cancellation_token.is_cancelled() {
-            return;
-        }
 
         trace!(task_kind = ?task.kind, sub_id, "aborting running task");
         task.cancellation_token.cancel();
@@ -629,6 +719,29 @@ impl Session {
         });
         self.send_event(task.turn_context.as_ref(), event).await;
     }
+}
+
+/// Prunes finished tasks after a turn completes, then wakes pending input or an active goal.
+fn idle_pending_work_scheduler(session: Arc<Session>) -> BoxFuture<'static, ()> {
+    // Erase the future type so `on_task_finished` and `start_task` do not recursively depend on
+    // each other's inferred async state machines.
+    Box::pin(async move {
+        tokio::task::yield_now().await;
+        {
+            let mut active = session.active_turn.lock().await;
+            if let Some(active_turn) = active.as_mut() {
+                active_turn
+                    .tasks
+                    .retain(|_, task| !task.handle.is_finished());
+                if active_turn.tasks.is_empty() {
+                    *active = None;
+                }
+            }
+        }
+        session
+            .maybe_start_turn_for_pending_work_or_goal_continuation()
+            .await;
+    })
 }
 
 #[cfg(test)]
