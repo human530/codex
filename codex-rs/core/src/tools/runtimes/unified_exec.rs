@@ -185,11 +185,10 @@ impl Approvable<UnifiedExecRequest> for UnifiedExecRuntime<'_> {
         &self,
         req: &UnifiedExecRequest,
     ) -> Option<PermissionRequestPayload> {
-        Some(PermissionRequestPayload {
-            tool_name: "Bash".to_string(),
-            command: req.hook_command.clone(),
-            description: req.justification.clone(),
-        })
+        Some(PermissionRequestPayload::bash(
+            req.hook_command.clone(),
+            req.justification.clone(),
+        ))
     }
 
     fn sandbox_mode_for_first_attempt(&self, req: &UnifiedExecRequest) -> SandboxOverride {

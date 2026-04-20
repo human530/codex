@@ -231,7 +231,8 @@ async fn shell_pre_tool_use_payload_uses_joined_command() {
             payload,
         }),
         Some(crate::tools::registry::PreToolUsePayload {
-            command: "bash -lc 'printf hi'".to_string(),
+            tool_name: "Bash".to_string(),
+            tool_input: json!({ "command": "bash -lc 'printf hi'" }),
         })
     );
 }
@@ -256,13 +257,14 @@ async fn shell_command_pre_tool_use_payload_uses_raw_command() {
             payload,
         }),
         Some(crate::tools::registry::PreToolUsePayload {
-            command: "printf shell command".to_string(),
+            tool_name: "Bash".to_string(),
+            tool_input: json!({ "command": "printf shell command" }),
         })
     );
 }
 
-#[test]
-fn build_post_tool_use_payload_uses_tool_output_wire_value() {
+#[tokio::test]
+async fn build_post_tool_use_payload_uses_tool_output_wire_value() {
     let payload = ToolPayload::Function {
         arguments: json!({ "command": "printf shell command" }).to_string(),
     };
@@ -274,11 +276,23 @@ fn build_post_tool_use_payload_uses_tool_output_wire_value() {
     let handler = ShellCommandHandler {
         backend: super::ShellCommandBackend::Classic,
     };
+    let (session, turn) = make_session_and_context().await;
 
     assert_eq!(
-        handler.post_tool_use_payload("call-42", &payload, &output),
+        handler.post_tool_use_payload(
+            &ToolInvocation {
+                session: session.into(),
+                turn: turn.into(),
+                tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
+                call_id: "call-42".to_string(),
+                tool_name: codex_tools::ToolName::plain("shell_command"),
+                payload,
+            },
+            &output,
+        ),
         Some(crate::tools::registry::PostToolUsePayload {
-            command: "printf shell command".to_string(),
+            tool_name: "Bash".to_string(),
+            tool_input: json!({ "command": "printf shell command" }),
             tool_response: json!("shell output"),
         })
     );

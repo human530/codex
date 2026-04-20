@@ -382,11 +382,7 @@ impl NetworkApprovalService {
             &session,
             &turn_context,
             &guardian_approval_id,
-            PermissionRequestPayload {
-                tool_name: "Bash".to_string(),
-                command,
-                description: Some(format!("network-access {target}")),
-            },
+            PermissionRequestPayload::bash(command, Some(format!("network-access {target}"))),
         )
         .await
         {

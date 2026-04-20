@@ -200,11 +200,10 @@ impl Approvable<ShellRequest> for ShellRuntime {
     }
 
     fn permission_request_payload(&self, req: &ShellRequest) -> Option<PermissionRequestPayload> {
-        Some(PermissionRequestPayload {
-            tool_name: "Bash".to_string(),
-            command: req.hook_command.clone(),
-            description: req.justification.clone(),
-        })
+        Some(PermissionRequestPayload::bash(
+            req.hook_command.clone(),
+            req.justification.clone(),
+        ))
     }
 
     fn sandbox_mode_for_first_attempt(&self, req: &ShellRequest) -> SandboxOverride {
