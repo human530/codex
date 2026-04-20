@@ -201,6 +201,23 @@ impl ChatWidget {
             SlashCommand::Plan => {
                 self.apply_plan_slash_command();
             }
+            SlashCommand::Goal => {
+                if !self.config.features.enabled(Feature::Goals) {
+                    return;
+                }
+                if let Some(thread_id) = self.thread_id {
+                    self.app_event_tx
+                        .send(AppEvent::OpenThreadGoalMenu { thread_id });
+                } else {
+                    self.add_info_message(
+                        "Usage: /goal <objective, optionally with a token budget>".to_string(),
+                        Some(
+                            "Example: /goal keep improving this benchmark for up to 50K tokens"
+                                .to_string(),
+                        ),
+                    );
+                }
+            }
             SlashCommand::Collab => {
                 if !self.collaboration_modes_enabled() {
                     self.add_info_message(
@@ -576,6 +593,58 @@ impl ChatWidget {
                     self.queue_user_message(user_message);
                 }
             }
+            SlashCommand::Goal if !trimmed.is_empty() => {
+                if !self.config.features.enabled(Feature::Goals) {
+                    return;
+                }
+                let prepared_args = args;
+                let prepared_elements = text_elements;
+                let mut history_text = "/goal ".to_string();
+                let mut history_text_elements = Vec::new();
+                append_text_with_rebased_elements(
+                    &mut history_text,
+                    &mut history_text_elements,
+                    &prepared_args,
+                    prepared_elements.clone(),
+                );
+                let prompt_prefix = "Set the current thread goal to the following long-running objective, extracting any explicit token budget from it, then continue working toward it:\n\n";
+                let mut prompt = String::from(prompt_prefix);
+                let mut prompt_elements = Vec::new();
+                append_text_with_rebased_elements(
+                    &mut prompt,
+                    &mut prompt_elements,
+                    &prepared_args,
+                    prepared_elements,
+                );
+                let (local_images, remote_image_urls, mention_bindings) =
+                    if source == SlashCommandDispatchSource::Live {
+                        (
+                            self.bottom_pane
+                                .take_recent_submission_images_with_placeholders(),
+                            self.take_remote_image_urls(),
+                            self.bottom_pane.take_recent_submission_mention_bindings(),
+                        )
+                    } else {
+                        (local_images, remote_image_urls, mention_bindings)
+                    };
+                let user_message = UserMessage {
+                    text: prompt,
+                    local_images,
+                    remote_image_urls,
+                    text_elements: prompt_elements,
+                    mention_bindings,
+                };
+                let submitted = self.submit_user_message_with_history_record(
+                    user_message,
+                    UserMessageHistoryRecord::Override(UserMessageHistoryOverride {
+                        text: history_text,
+                        text_elements: history_text_elements,
+                    }),
+                );
+                if submitted {
+                    self.bottom_pane.drain_pending_submission_state();
+                }
+            }
             SlashCommand::Side if !trimmed.is_empty() => {
                 let Some(parent_thread_id) = self.thread_id else {
                     self.add_error_message(
@@ -609,7 +678,7 @@ impl ChatWidget {
             }
             _ => self.dispatch_command(cmd),
         }
-        if source == SlashCommandDispatchSource::Live {
+        if source == SlashCommandDispatchSource::Live && cmd != SlashCommand::Goal {
             self.bottom_pane.drain_pending_submission_state();
         }
     }
@@ -699,6 +768,7 @@ impl ChatWidget {
             collaboration_modes_enabled: self.collaboration_modes_enabled(),
             connectors_enabled: self.connectors_enabled(),
             plugins_command_enabled: self.config.features.enabled(Feature::Plugins),
+            goal_command_enabled: self.config.features.enabled(Feature::Goals),
             fast_command_enabled: self.fast_mode_enabled(),
             personality_command_enabled: self.config.features.enabled(Feature::Personality),
             realtime_conversation_enabled: self.realtime_conversation_enabled(),
@@ -741,6 +811,7 @@ impl ChatWidget {
             | SlashCommand::Settings
             | SlashCommand::Personality
             | SlashCommand::Plan
+            | SlashCommand::Goal
             | SlashCommand::Collab
             | SlashCommand::Side
             | SlashCommand::Agent
