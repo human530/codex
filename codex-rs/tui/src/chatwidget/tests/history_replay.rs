@@ -428,7 +428,7 @@ async fn forked_thread_history_line_without_name_shows_id_once_snapshot() {
 
     let forked_from_id =
         ThreadId::from_string("019c2d47-4935-7423-a190-05691f566092").expect("forked id");
-    chat.emit_forked_thread_event(forked_from_id, None);
+    chat.emit_forked_thread_event(forked_from_id, /*fork_parent_title*/ None);
 
     let history_cell = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
@@ -503,7 +503,7 @@ async fn app_server_forked_thread_history_line_without_app_server_name_ignores_l
     std::fs::write(temp.path().join("session_index.jsonl"), session_index_entry)
         .expect("write session index");
 
-    chat.emit_forked_thread_event(forked_from_id, None);
+    chat.emit_forked_thread_event(forked_from_id, /*fork_parent_title*/ None);
 
     let history_cell = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
